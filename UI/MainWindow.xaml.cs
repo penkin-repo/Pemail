@@ -141,7 +141,9 @@ namespace Pemail.UI
 
         private void ComponentDispatcher_ThreadPreprocessMessage(ref MSG msg, ref bool handled)
         {
-            if (msg.message == WM_KEYDOWN && IsActive)
+            if (!IsActive) return;
+
+            if (msg.message == WM_KEYDOWN)
             {
                 int vk = msg.wParam.ToInt32();
                 ModifierKeys mods = Keyboard.Modifiers;

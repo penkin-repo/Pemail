@@ -286,6 +286,12 @@ namespace Pemail.Models
         public DateTime LastUsedUtc { get; set; }
 
         [ScriptIgnore]
+        internal string EmailNormCache;
+
+        [ScriptIgnore]
+        internal string NameNormCache;
+
+        [ScriptIgnore]
         public string Formatted
         {
             get

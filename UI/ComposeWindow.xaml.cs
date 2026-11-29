@@ -25,7 +25,10 @@ namespace Pemail.UI
         private readonly List<string> _attachments = new List<string>();
         private readonly string _inReplyTo;
         private readonly string _references;
+        private readonly System.Windows.Threading.DispatcherTimer _suggestTimer;
+        private readonly System.Windows.Threading.DispatcherTimer _batchCountTimer;
         private TextBox _activeRecipientBox;
+        private bool _suggestShowIfEmpty;
         private bool _suppressSuggest;
         private bool _suppressListSelection;
         private bool _isBatchSending;
@@ -40,6 +43,14 @@ namespace Pemail.UI
             _store = store;
             _inReplyTo = inReplyTo;
             _references = references;
+
+            _suggestTimer = new System.Windows.Threading.DispatcherTimer();
+            _suggestTimer.Interval = TimeSpan.FromMilliseconds(120);
+            _suggestTimer.Tick += SuggestTimer_Tick;
+
+            _batchCountTimer = new System.Windows.Threading.DispatcherTimer();
+            _batchCountTimer.Interval = TimeSpan.FromMilliseconds(120);
+            _batchCountTimer.Tick += BatchCountTimer_Tick;
 
             CmbFrom.ItemsSource = _store.Accounts;
             if (defaultAccount != null)
@@ -72,21 +83,51 @@ namespace Pemail.UI
 
         private void SetPlainTextBody(string text)
         {
-            TxtBody.Document.Blocks.Clear();
-            string normalized = (text ?? string.Empty).Replace("\r\n", "\n").Replace('\r', '\n');
-            string[] lines = normalized.Split('\n');
-            for (int i = 0; i < lines.Length; i++)
+            TxtBody.BeginChange();
+            try
             {
-                Paragraph p = new Paragraph();
-                if (!string.IsNullOrEmpty(lines[i]))
+                TxtBody.Document.Blocks.Clear();
+                string normalized = (text ?? string.Empty).Replace("\r\n", "\n").Replace('\r', '\n');
+                if (string.IsNullOrEmpty(normalized))
                 {
-                    p.Inlines.Add(new Run(lines[i]));
+                    TxtBody.Document.Blocks.Add(new Paragraph());
                 }
-                TxtBody.Document.Blocks.Add(p);
+                else
+                {
+                    // Если текст начинается с пустых строк (ответ/пересылка), держим верхний абзац ввода отдельно от цитаты —
+                    // при печати WPF пересчитывает только маленький верхний абзац, не трогая всю цитату ниже
+                    int startIdx = 0;
+                    if (normalized.StartsWith("\n\n"))
+                    {
+                        TxtBody.Document.Blocks.Add(new Paragraph());
+                        startIdx = 2;
+                    }
+                    else if (normalized.StartsWith("\n"))
+                    {
+                        TxtBody.Document.Blocks.Add(new Paragraph());
+                        startIdx = 1;
+                    }
+
+                    string rest = startIdx > 0 ? normalized.Substring(startIdx) : normalized;
+                    if (!string.IsNullOrEmpty(rest))
+                    {
+                        string[] lines = rest.Split('\n');
+                        Paragraph p = new Paragraph();
+                        for (int i = 0; i < lines.Length; i++)
+                        {
+                            if (i > 0) p.Inlines.Add(new LineBreak());
+                            if (!string.IsNullOrEmpty(lines[i]))
+                            {
+                                p.Inlines.Add(new Run(lines[i]));
+                            }
+                        }
+                        TxtBody.Document.Blocks.Add(p);
+                    }
+                }
             }
-            if (TxtBody.Document.Blocks.Count == 0)
+            finally
             {
-                TxtBody.Document.Blocks.Add(new Paragraph());
+                TxtBody.EndChange();
             }
             TxtBody.CaretPosition = TxtBody.Document.ContentStart;
         }
@@ -135,7 +176,7 @@ namespace Pemail.UI
             {
                 e.CancelCommand();
                 InsertTableAtCaret(rows, colCount);
-                TxtStatus.Text = string.Format("Вставлена таблица {0}×{1}", rows.Count, colCount);
+                SetStatus(string.Format("Вставлена таблица {0}×{1}", rows.Count, colCount));
                 return;
             }
 
@@ -594,11 +635,12 @@ namespace Pemail.UI
         private void RecipientBox_GotFocus(object sender, KeyboardFocusChangedEventArgs e)
         {
             _activeRecipientBox = sender as TextBox;
-            UpdateSuggestions(_activeRecipientBox, false);
+            ScheduleSuggestions(false);
         }
 
         private void RecipientBox_LostFocus(object sender, KeyboardFocusChangedEventArgs e)
         {
+            _suggestTimer.Stop();
             if (!LstSuggest.IsKeyboardFocusWithin && !PopupSuggest.IsMouseOver)
             {
                 PopupSuggest.IsOpen = false;
@@ -610,7 +652,29 @@ namespace Pemail.UI
             if (_suppressSuggest) return;
             TextBox tb = sender as TextBox;
             _activeRecipientBox = tb;
-            UpdateSuggestions(tb, true);
+            ScheduleSuggestions(true);
+        }
+
+        private void ScheduleSuggestions(bool showEvenIfEmpty)
+        {
+            _suggestShowIfEmpty = showEvenIfEmpty;
+            _suggestTimer.Stop();
+            _suggestTimer.Start();
+        }
+
+        private void SuggestTimer_Tick(object sender, EventArgs e)
+        {
+            _suggestTimer.Stop();
+            if (_activeRecipientBox != null && _activeRecipientBox.IsKeyboardFocused)
+            {
+                UpdateSuggestions(_activeRecipientBox, _suggestShowIfEmpty);
+            }
+        }
+
+        private void BatchCountTimer_Tick(object sender, EventArgs e)
+        {
+            _batchCountTimer.Stop();
+            UpdateBatchCountUi();
         }
 
         private void UpdateSuggestions(TextBox tb, bool showEvenIfEmpty)
@@ -845,7 +909,8 @@ namespace Pemail.UI
         private void TxtBatchTo_TextChanged(object sender, TextChangedEventArgs e)
         {
             TxtBatchHint.Visibility = string.IsNullOrEmpty(TxtBatchTo.Text) ? Visibility.Visible : Visibility.Collapsed;
-            UpdateBatchCountUi();
+            _batchCountTimer.Stop();
+            _batchCountTimer.Start();
         }
 
         private void UpdateBatchCountUi()
@@ -955,6 +1020,36 @@ namespace Pemail.UI
             _suppressListSelection = false;
         }
 
+        private void SetStatus(string text, bool showProgress = false, bool indeterminate = true, double value = 0, double maximum = 100)
+        {
+            if (string.IsNullOrWhiteSpace(text))
+            {
+                TxtStatus.Text = string.Empty;
+                PrgSend.IsIndeterminate = false;
+                PrgSend.Visibility = Visibility.Collapsed;
+                BannerStatus.Visibility = Visibility.Collapsed;
+                return;
+            }
+
+            TxtStatus.Text = text;
+            BannerStatus.Visibility = Visibility.Visible;
+            if (showProgress)
+            {
+                PrgSend.Visibility = Visibility.Visible;
+                PrgSend.IsIndeterminate = indeterminate;
+                if (!indeterminate)
+                {
+                    PrgSend.Maximum = maximum > 0 ? maximum : 1;
+                    PrgSend.Value = Math.Max(0, Math.Min(value, PrgSend.Maximum));
+                }
+            }
+            else
+            {
+                PrgSend.IsIndeterminate = false;
+                PrgSend.Visibility = Visibility.Collapsed;
+            }
+        }
+
         private void CmbSavedLists_SelectionChanged(object sender, SelectionChangedEventArgs e)
         {
             if (_suppressListSelection) return;
@@ -964,7 +1059,7 @@ namespace Pemail.UI
 
             List<string> list = sel.Recipients ?? new List<string>();
             TxtBatchTo.Text = string.Join(Environment.NewLine, list);
-            TxtStatus.Text = string.Format("Загружен список «{0}» ({1})", sel.Name, list.Count);
+            SetStatus(string.Format("Загружен список «{0}» ({1})", sel.Name, list.Count));
         }
 
         private void BtnSaveList_Click(object sender, RoutedEventArgs e)
@@ -999,7 +1094,7 @@ namespace Pemail.UI
 
             MailingListEntry saved = _store.UpsertMailingList(cleanName, recipients);
             RefreshSavedListsCombo(saved != null ? saved.Id : null);
-            TxtStatus.Text = string.Format("Список «{0}» сохранён ({1})", cleanName, recipients.Count);
+            SetStatus(string.Format("Список «{0}» сохранён ({1})", cleanName, recipients.Count));
         }
 
         private void BtnDeleteList_Click(object sender, RoutedEventArgs e)
@@ -1016,7 +1111,7 @@ namespace Pemail.UI
 
             _store.DeleteMailingList(sel.Id);
             RefreshSavedListsCombo(null);
-            TxtStatus.Text = "Список удалён.";
+            SetStatus("Список удалён.");
         }
 
         private string PromptListName(string initialName, int recipientCount)
@@ -1163,7 +1258,7 @@ namespace Pemail.UI
             }
 
             BtnSend.IsEnabled = false;
-            TxtStatus.Text = "Отправка...";
+            SetStatus("Отправка письма...", true, true);
             bool saveServer = ChkSaveOnServer.IsChecked == true;
             string to = TxtTo.Text.Trim().TrimEnd(',', ';').Trim();
             string cc = TxtCc.Text.Trim().TrimEnd(',', ';').Trim();
@@ -1221,7 +1316,7 @@ namespace Pemail.UI
             }
             catch (Exception ex)
             {
-                TxtStatus.Text = string.Empty;
+                SetStatus(null);
                 MessageBox.Show("Ошибка отправки: " + ex.Message, "SMTP", MessageBoxButton.OK, MessageBoxImage.Error);
             }
             finally
@@ -1279,7 +1374,7 @@ namespace Pemail.UI
             _isBatchSending = true;
             _cancelBatchRequested = false;
             SetBatchUiBusy(true);
-            TxtStatus.Text = "Подключение к SMTP...";
+            SetStatus("Подключение к SMTP...", true, true);
 
             int sentNow = 0;
             List<string> failedDetails = new List<string>();
@@ -1344,7 +1439,7 @@ namespace Pemail.UI
                                 int currentNum = i + 1;
                                 Dispatcher.BeginInvoke(new Action(delegate
                                 {
-                                    TxtStatus.Text = string.Format("Отправка {0} из {1}: {2}", currentNum, recipients.Count, rcpt);
+                                    SetStatus(string.Format("Отправка {0} из {1}: {2}", currentNum, recipients.Count, rcpt), true, false, currentNum - 1, recipients.Count);
                                 }));
 
                                 byte[] rawMime = SmtpClientEx.BuildMimeMessage(
@@ -1432,9 +1527,10 @@ namespace Pemail.UI
                                     while (waited < delayMs && !_cancelBatchRequested)
                                     {
                                         int remSec = (int)Math.Ceiling((delayMs - waited) / 1000.0);
+                                        int doneNow = sentNow;
                                         Dispatcher.BeginInvoke(new Action(delegate
                                         {
-                                            TxtStatus.Text = string.Format("Отправлено {0}/{1} · пауза {2} с перед №{3}...", sentNow, recipients.Count, remSec, nextNum);
+                                            SetStatus(string.Format("Отправлено {0} из {1} · антиспам-пауза {2} с перед №{3}...", doneNow, recipients.Count, remSec, nextNum), true, false, doneNow, recipients.Count);
                                         }));
                                         int step = Math.Min(200, delayMs - waited);
                                         Thread.Sleep(step);
@@ -1472,7 +1568,7 @@ namespace Pemail.UI
 
             if (!string.IsNullOrEmpty(fatalError))
             {
-                TxtStatus.Text = string.Format("Остановлено с ошибкой (отправлено: {0})", sentNow);
+                SetStatus(string.Format("Остановлено с ошибкой (отправлено: {0})", sentNow));
                 MessageBox.Show("Ошибка SMTP при рассылке: " + fatalError + (sentNow > 0 ? "\n\nУспешно отправлено до ошибки: " + sentNow : string.Empty),
                     "Рассылка", MessageBoxButton.OK, MessageBoxImage.Error);
                 return;
@@ -1480,7 +1576,7 @@ namespace Pemail.UI
 
             if (failedDetails.Count == 0 && skippedByCancel.Count == 0)
             {
-                TxtStatus.Text = string.Format("Готово: отправлено {0}", sentNow);
+                SetStatus(string.Format("Готово: отправлено {0}", sentNow));
                 MessageBox.Show(string.Format("Рассылка завершена! Успешно отправлено писем: {0}.", sentNow),
                     "Рассылка", MessageBoxButton.OK, MessageBoxImage.Information);
                 Close();
@@ -1507,7 +1603,7 @@ namespace Pemail.UI
                 }
             }
 
-            TxtStatus.Text = string.Format("Отправлено: {0}, ошибок: {1}", sentNow, failedDetails.Count);
+            SetStatus(string.Format("Отправлено: {0}, ошибок: {1}", sentNow, failedDetails.Count));
             MessageBox.Show(report.ToString(), "Итог рассылки", MessageBoxButton.OK,
                 failedDetails.Count > 0 ? MessageBoxImage.Warning : MessageBoxImage.Information);
         }
@@ -1518,10 +1614,12 @@ namespace Pemail.UI
             {
                 e.Cancel = true;
                 _cancelBatchRequested = true;
-                TxtStatus.Text = "Остановка после текущего письма...";
+                SetStatus("Остановка после текущего письма...", true, true);
                 BtnCancel.IsEnabled = false;
                 return;
             }
+            _suggestTimer.Stop();
+            _batchCountTimer.Stop();
             base.OnClosing(e);
         }
 
@@ -1530,7 +1628,7 @@ namespace Pemail.UI
             if (_isBatchSending)
             {
                 _cancelBatchRequested = true;
-                TxtStatus.Text = "Остановка после текущего письма...";
+                SetStatus("Остановка после текущего письма...", true, true);
                 BtnCancel.IsEnabled = false;
                 return;
             }

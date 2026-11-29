@@ -250,8 +250,18 @@ namespace Pemail.Storage
                 return true;
             }
 
-            string emailNorm = Normalize(contact.Email);
-            string nameNorm = Normalize(contact.DisplayName);
+            string emailNorm = contact.EmailNormCache;
+            if (emailNorm == null)
+            {
+                emailNorm = Normalize(contact.Email);
+                contact.EmailNormCache = emailNorm;
+            }
+            string nameNorm = contact.NameNormCache;
+            if (nameNorm == null)
+            {
+                nameNorm = Normalize(contact.DisplayName);
+                contact.NameNormCache = nameNorm;
+            }
 
             // 1. Точное совпадение с начала email (например "42" -> "422000@list.ru")
             if (emailNorm.StartsWith(queryNorm, StringComparison.Ordinal))

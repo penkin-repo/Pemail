@@ -119,28 +119,48 @@
             </DockPanel>
         </Border>
 
-        <DockPanel DockPanel.Dock="Bottom" Margin="0,8,0,0">
-            <CheckBox x:Name="ChkSaveOnServer" DockPanel.Dock="Left" Content="Сохранить копию в «Отправленные» на сервере" IsChecked="True" VerticalAlignment="Center" FontSize="12"/>
-            <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
-                <TextBlock x:Name="TxtStatus" VerticalAlignment="Center" Foreground="{DynamicResource AccentBrush}" FontSize="12" Margin="0,0,10,0"/>
-                <Button x:Name="BtnSend" Style="{StaticResource PrimaryButton}" Click="BtnSend_Click" Margin="0,0,6,0" ToolTip="Отправить письмо (Ctrl+Enter)">
-                    <StackPanel Orientation="Horizontal">
-                        <Viewbox Width="13" Height="13" Margin="0,0,5,0">
-                            <Canvas Width="24" Height="24">
-                                <Path Data="{StaticResource IconSend}" Stroke="#FFFFFF" StrokeThickness="2" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"/>
-                            </Canvas>
-                        </Viewbox>
-                        <TextBlock x:Name="TxtBtnSend" Text="Отправить (Ctrl+Enter)"/>
+        <StackPanel DockPanel.Dock="Bottom" Margin="0,8,0,0">
+            <!-- Вынесенная статус-плашка (появляется при отправке, рассылке, вставке таблицы или работе со списками) -->
+            <Border x:Name="BannerStatus" Visibility="Collapsed"
+                    Background="{DynamicResource BgSubtle}" BorderBrush="{DynamicResource BorderSubtle}"
+                    BorderThickness="1" CornerRadius="6" Padding="10,6" Margin="0,0,0,8">
+                <DockPanel>
+                    <ProgressBar x:Name="PrgSend" DockPanel.Dock="Right" Width="130" Height="6"
+                                 VerticalAlignment="Center" Margin="12,0,0,0" Visibility="Collapsed"
+                                 Foreground="{DynamicResource AccentBrush}" Background="{DynamicResource BorderSubtle}" BorderThickness="0"/>
+                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                        <Ellipse Width="7" Height="7" Fill="{DynamicResource AccentBrush}" VerticalAlignment="Center" Margin="0,0,8,0"/>
+                        <TextBlock x:Name="TxtStatus" VerticalAlignment="Center" Foreground="{DynamicResource TextPrimary}"
+                                   FontSize="12" FontWeight="Medium" TextTrimming="CharacterEllipsis"/>
                     </StackPanel>
-                </Button>
-                <Button x:Name="BtnCancel" Content="Отмена" Click="BtnCancel_Click"/>
-            </StackPanel>
-        </DockPanel>
+                </DockPanel>
+            </Border>
+
+            <DockPanel>
+                <CheckBox x:Name="ChkSaveOnServer" DockPanel.Dock="Left" Content="Сохранить копию в «Отправленные» на сервере" IsChecked="True" VerticalAlignment="Center" FontSize="12"/>
+                <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" Margin="12,0,0,0">
+                    <Button x:Name="BtnSend" Style="{StaticResource PrimaryButton}" Click="BtnSend_Click" Margin="0,0,6,0" ToolTip="Отправить письмо (Ctrl+Enter)">
+                        <StackPanel Orientation="Horizontal">
+                            <Viewbox Width="13" Height="13" Margin="0,0,5,0">
+                                <Canvas Width="24" Height="24">
+                                    <Path Data="{StaticResource IconSend}" Stroke="#FFFFFF" StrokeThickness="2" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"/>
+                                </Canvas>
+                            </Viewbox>
+                            <TextBlock x:Name="TxtBtnSend" Text="Отправить (Ctrl+Enter)"/>
+                        </StackPanel>
+                    </Button>
+                    <Button x:Name="BtnCancel" Content="Отмена" Click="BtnCancel_Click"/>
+                </StackPanel>
+            </DockPanel>
+        </StackPanel>
 
         <Border Background="{DynamicResource BgInput}" BorderBrush="{DynamicResource BorderSubtle}" BorderThickness="1" CornerRadius="6">
             <RichTextBox x:Name="TxtBody" AcceptsReturn="True" AcceptsTab="True"
                          VerticalScrollBarVisibility="Auto" BorderThickness="0" Padding="10"
                          FontFamily="Segoe UI" FontSize="13"
+                         IsDocumentEnabled="False" SpellCheck.IsEnabled="False"
+                         AutoWordSelection="False" UndoLimit="64"
+                         TextOptions.TextFormattingMode="Display"
                          PreviewKeyDown="TxtBody_PreviewKeyDown"
                          ToolTip="Вставка из Excel (Ctrl+V) автоматически оформляется в таблицу. Ctrl+Shift+V — вставить как обычный текст.">
                 <RichTextBox.Resources>
@@ -148,7 +168,7 @@
                         <Setter Property="Margin" Value="0,0,0,4"/>
                     </Style>
                 </RichTextBox.Resources>
-                <FlowDocument PagePadding="0"/>
+                <FlowDocument PagePadding="0" IsOptimalParagraphEnabled="False" IsHyphenationEnabled="False"/>
             </RichTextBox>
         </Border>
     </DockPanel>
