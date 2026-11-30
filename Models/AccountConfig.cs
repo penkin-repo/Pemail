@@ -11,6 +11,16 @@ namespace Pemail.Models
         Custom = 2
     }
 
+    /// <summary>
+    /// Способ входа в ящик. Password — обычный пароль приложения (поведение по умолчанию,
+    /// в том числе для конфигов, сохранённых до появления OAuth).
+    /// </summary>
+    public enum MailAuthMode
+    {
+        Password = 0,
+        GoogleOAuth = 1
+    }
+
     public class AccountConfig
     {
         public string Id { get; set; }
@@ -18,6 +28,8 @@ namespace Pemail.Models
         public MailProvider Provider { get; set; }
         public string Email { get; set; }
         public string EncryptedPassword { get; set; }
+        public MailAuthMode AuthMode { get; set; }
+        public string EncryptedRefreshToken { get; set; }
         public string ImapHost { get; set; }
         public int ImapPort { get; set; }
         public string SmtpHost { get; set; }
@@ -30,6 +42,7 @@ namespace Pemail.Models
         public AccountConfig()
         {
             Id = Guid.NewGuid().ToString("N").Substring(0, 10);
+            AuthMode = MailAuthMode.Password;
             ImapPort = 993;
             SmtpPort = 465;
             SmtpImplicitTls = true;
@@ -63,24 +76,46 @@ namespace Pemail.Models
             return cfg;
         }
 
+        /// <summary>Вход через Google OAuth 2.0 выбран явно (пароль приложения не используется).</summary>
+        public bool UsesOAuth
+        {
+            get { return AuthMode == MailAuthMode.GoogleOAuth; }
+        }
+
         public void SetPassword(string plainPassword)
         {
-            if (string.IsNullOrEmpty(plainPassword))
-            {
-                EncryptedPassword = string.Empty;
-                return;
-            }
-            byte[] raw = Encoding.UTF8.GetBytes(plainPassword);
-            byte[] enc = ProtectedData.Protect(raw, null, DataProtectionScope.CurrentUser);
-            EncryptedPassword = Convert.ToBase64String(enc);
+            EncryptedPassword = ProtectString(plainPassword);
         }
 
         public string GetPassword()
         {
-            if (string.IsNullOrEmpty(EncryptedPassword)) return string.Empty;
+            return UnprotectString(EncryptedPassword);
+        }
+
+        public void SetRefreshToken(string refreshToken)
+        {
+            EncryptedRefreshToken = ProtectString(refreshToken);
+        }
+
+        public string GetRefreshToken()
+        {
+            return UnprotectString(EncryptedRefreshToken);
+        }
+
+        private static string ProtectString(string plain)
+        {
+            if (string.IsNullOrEmpty(plain)) return string.Empty;
+            byte[] raw = Encoding.UTF8.GetBytes(plain);
+            byte[] enc = ProtectedData.Protect(raw, null, DataProtectionScope.CurrentUser);
+            return Convert.ToBase64String(enc);
+        }
+
+        private static string UnprotectString(string encryptedBase64)
+        {
+            if (string.IsNullOrEmpty(encryptedBase64)) return string.Empty;
             try
             {
-                byte[] enc = Convert.FromBase64String(EncryptedPassword);
+                byte[] enc = Convert.FromBase64String(encryptedBase64);
                 byte[] raw = ProtectedData.Unprotect(enc, null, DataProtectionScope.CurrentUser);
                 return Encoding.UTF8.GetString(raw);
             }

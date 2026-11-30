@@ -179,6 +179,66 @@ namespace Pemail.Mime
             return string.Empty;
         }
 
+        public static string ExtractReadablePlainText(ParsedEmail email)
+        {
+            if (email == null) return string.Empty;
+            if (!string.IsNullOrWhiteSpace(email.TextBody))
+            {
+                return email.TextBody.Replace("\r\n", "\n").Replace('\r', '\n').Replace("\n", "\r\n").TrimEnd();
+            }
+            if (!string.IsNullOrWhiteSpace(email.HtmlBody))
+            {
+                string s = ScriptRegex.Replace(email.HtmlBody, string.Empty);
+                s = Regex.Replace(s, @"<style\b[^>]*>[\s\S]*?</style>", string.Empty, RegexOptions.IgnoreCase);
+                s = Regex.Replace(s, @"<head\b[^>]*>[\s\S]*?</head>", string.Empty, RegexOptions.IgnoreCase);
+                s = Regex.Replace(s, @"<br\s*/?>", "\n", RegexOptions.IgnoreCase);
+                s = Regex.Replace(s, @"</(p|div|tr|h[1-6]|blockquote|pre)>", "\n", RegexOptions.IgnoreCase);
+                s = Regex.Replace(s, @"<li\b[^>]*>", "• ", RegexOptions.IgnoreCase);
+                s = Regex.Replace(s, @"</li>", "\n", RegexOptions.IgnoreCase);
+                s = Regex.Replace(s, @"</(td|th)>", "\t", RegexOptions.IgnoreCase);
+                s = Regex.Replace(s, @"<[^>]+>", string.Empty);
+                s = System.Net.WebUtility.HtmlDecode(s);
+                s = s.Replace("\r\n", "\n").Replace('\r', '\n').Replace('\u00A0', ' ');
+                string[] rawLines = s.Split('\n');
+                StringBuilder sb = new StringBuilder();
+                int emptyRun = 0;
+                foreach (string rawLine in rawLines)
+                {
+                    string line = rawLine.TrimEnd(' ', '\t');
+                    if (string.IsNullOrWhiteSpace(line))
+                    {
+                        emptyRun++;
+                        if (emptyRun <= 2 && sb.Length > 0) sb.Append("\r\n");
+                    }
+                    else
+                    {
+                        emptyRun = 0;
+                        if (sb.Length > 0) sb.Append("\r\n");
+                        sb.Append(line.TrimStart(' '));
+                    }
+                }
+                return sb.ToString().Trim();
+            }
+            return string.Empty;
+        }
+
+        public static string ExtractBodyInnerHtml(string html)
+        {
+            if (string.IsNullOrWhiteSpace(html)) return string.Empty;
+            string clean = ScriptRegex.Replace(html, string.Empty);
+            clean = EventAttrRegex.Replace(clean, string.Empty);
+            Match m = Regex.Match(clean, @"<body\b[^>]*>([\s\S]*?)</body>", RegexOptions.IgnoreCase);
+            if (m.Success)
+            {
+                return m.Groups[1].Value.Trim();
+            }
+            clean = Regex.Replace(clean, @"<!DOCTYPE[^>]*>", string.Empty, RegexOptions.IgnoreCase);
+            clean = Regex.Replace(clean, @"<head\b[^>]*>[\s\S]*?</head>", string.Empty, RegexOptions.IgnoreCase);
+            clean = Regex.Replace(clean, @"</?html\b[^>]*>", string.Empty, RegexOptions.IgnoreCase);
+            clean = Regex.Replace(clean, @"</?body\b[^>]*>", string.Empty, RegexOptions.IgnoreCase);
+            return clean.Trim();
+        }
+
         private static string CollapseWhitespace(string text, int maxLen)
         {
             if (string.IsNullOrEmpty(text)) return string.Empty;

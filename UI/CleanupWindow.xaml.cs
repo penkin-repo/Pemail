@@ -121,7 +121,7 @@ namespace Pemail.UI
                     AppendLog("Подключение к " + acc.ImapHost + "...");
                     using (ImapClient imap = new ImapClient())
                     {
-                        imap.ConnectAndLogin(acc.ImapHost, acc.ImapPort, acc.Email, acc.GetPassword());
+                        imap.Connect(acc);
                         List<MailFolderInfo> folders = imap.ListFolders();
                         MailFolderInfo trash = folders.FirstOrDefault(f => f.IsTrash && f.IsSelectable);
                         string trashRaw = trash != null ? trash.RawName : null;

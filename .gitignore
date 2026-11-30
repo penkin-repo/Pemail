@@ -11,7 +11,11 @@ accounts.json
 index.json
 contacts.json
 lists.json
+drafts.json
+DraftFiles/
 settings.json
+oauth-client.json
+client_secret_*.json
 *.eml
 *.eml.gz
 

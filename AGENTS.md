@@ -22,16 +22,20 @@
 ## Архитектура и инварианты
 
 1. **Безопасность данных пользователя:**
-   - Пароли приложений шифруются через `ProtectedData` (`DataProtectionScope.CurrentUser`) в `Models/AccountConfig.cs`.
-   - Никогда не коммитить `PemailData/`, `bin/`, `obj/`, `*.eml`, `*.eml.gz`, `accounts.json`, `index.json`, `contacts.json`.
+   - Пароли приложений и OAuth refresh-токены шифруются через `ProtectedData` (`DataProtectionScope.CurrentUser`) в `Models/AccountConfig.cs`.
+   - Никогда не коммитить `PemailData/`, `bin/`, `obj/`, `*.eml`, `*.eml.gz`, `accounts.json`, `oauth-client.json`, `client_secret_*.json`, `index.json`, `contacts.json`, `lists.json`, `drafts.json`, `DraftFiles/`.
    - Перед удалением писем с сервера в режиме архивации (`CleanupWindow`, `BtnArchiveSingle_Click`) **обязательно** проверять `ArchiveStore.VerifyLocalCopy(entry)`.
 
 2. **Логика синхронизации и архива (`Storage/ArchiveStore.cs`, `UI/MainWindow.xaml.cs`):**
    - `OnServer = true, IsArchived = false` — обычное синхронизированное письмо. Если его удалили на сервере (Яндекс/Gmail), `ReconcileFolderServerUids` удаляет его и локально при синхронизации.
-   - `IsArchived = true` — письмо явно отправлено в локальный архив (кнопка «В архив» или «Очистка ГБ»). Синхронизация никогда не удаляет архивные письма с диска, а лишь снимает флаг `OnServer = false`.
+   - `OnServer = true, IsArchived = true` — письмо закреплено в локальном архиве, но пока остаётся на сервере. `BtnArchiveKeepServer_Click` проверяет локальную копию и только устанавливает `IsArchived`; никаких IMAP-команд удаления в этом режиме быть не должно.
+   - `OnServer = false, IsArchived = true` — письмо находится только в локальном архиве. «В архив (убрать с сервера)» и «Очистка ГБ» устанавливают этот режим после успешного удаления письма на сервере.
+   - Синхронизация никогда не удаляет архивные письма (`IsArchived = true`) с диска: если письмо исчезло на сервере, она лишь снимает флаг `OnServer`.
+   - Локальные черновики (`IsDraft = true`, `drafts.json`, `DraftFiles/`) не участвуют в серверной сверке и не должны удаляться синхронизацией.
    - `RebuildFolderTree()` обязан сохранять текущую выбранную папку пользователя и не сбрасывать выделение на «Все письма».
 
-3. **Сетевые протоколы (`Net/ImapClient.cs`, `Net/SmtpClientEx.cs`):**
+3. **Сетевые протоколы (`Net/ImapClient.cs`, `Net/SmtpClientEx.cs`, `Net/GoogleOAuth.cs`):**
+   - Gmail OAuth использует Authorization Code + PKCE с loopback-redirect и XOAUTH2 для IMAP/SMTP; Client ID / Client Secret загружаются из `PemailData/oauth-client.json`, а не встраиваются в исходники.
    - Скачивание по умолчанию идёт через `BODY.PEEK[]`, чтобы не сбивать статус «непрочитано» на сервере (если не включено `MarkReadOnServer`).
    - Для реального освобождения квоты на Gmail и Яндексе удаление выполняется через `UID COPY` в Корзину (`\Trash`) + `+FLAGS.SILENT (\Deleted)` + `EXPUNGE` (и опционально `EmptyTrash`).
    - В `ImapClient.ListFolders()` папка `[Gmail]/All Mail` (`\All`) исключается из скачивания в `MainWindow` во избежание дублирования писем.

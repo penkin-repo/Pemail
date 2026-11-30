@@ -39,7 +39,7 @@ namespace Pemail.UI
 
         private void StartNew()
         {
-            _editing = null;
+            _editing = new AccountConfig();
             LstAccounts.SelectedIndex = -1;
             _suppressPreset = false;
             CmbProvider.SelectedIndex = 0;
@@ -48,6 +48,9 @@ namespace Pemail.UI
             PwdBox.Password = string.Empty;
             ApplyProviderPreset(MailProvider.Gmail);
             ChkMarkRead.IsChecked = false;
+            ChkOAuth.IsChecked = false;
+            LoadOAuthClientFields();
+            ApplyAuthModeAvailability(MailProvider.Gmail);
             TxtStatus.Text = string.Empty;
         }
 
@@ -74,8 +77,21 @@ namespace Pemail.UI
         private void CmbProvider_SelectionChanged(object sender, SelectionChangedEventArgs e)
         {
             if (_suppressPreset || !IsLoaded) return;
-            if (CmbProvider.SelectedIndex == 0) ApplyProviderPreset(MailProvider.Gmail);
-            else if (CmbProvider.SelectedIndex == 1) ApplyProviderPreset(MailProvider.Yandex);
+            MailProvider provider = (MailProvider)Math.Max(0, CmbProvider.SelectedIndex);
+            ApplyProviderPreset(provider);
+            ApplyAuthModeAvailability(provider);
+        }
+
+        /// <summary>OAuth 2.0 реализован только для Gmail — прочие остаются на пароле приложения.</summary>
+        private void ApplyAuthModeAvailability(MailProvider provider)
+        {
+            bool supported = provider == MailProvider.Gmail;
+            ChkOAuth.IsEnabled = supported;
+            ChkOAuth.ToolTip = supported
+                ? null
+                : "Вход через Google доступен только для провайдера Gmail.";
+            if (!supported) ChkOAuth.IsChecked = false;
+            UpdateAuthModeUi();
         }
 
         private void LstAccounts_SelectionChanged(object sender, SelectionChangedEventArgs e)
@@ -94,6 +110,9 @@ namespace Pemail.UI
             TxtSmtpPort.Text = acc.SmtpPort.ToString();
             ChkImplicitTls.IsChecked = acc.SmtpImplicitTls;
             ChkMarkRead.IsChecked = acc.MarkReadOnServer;
+            ChkOAuth.IsChecked = acc.UsesOAuth;
+            LoadOAuthClientFields();
+            ApplyAuthModeAvailability(acc.Provider);
             TxtStatus.Text = string.Empty;
             _suppressPreset = false;
         }
@@ -121,6 +140,11 @@ namespace Pemail.UI
 
         private AccountConfig BuildFromForm(out string error)
         {
+            return BuildFromForm(true, out error);
+        }
+
+        private AccountConfig BuildFromForm(bool requireCredentials, out string error)
+        {
             error = null;
             string email = TxtEmail.Text.Trim();
             if (string.IsNullOrEmpty(email) || !email.Contains("@"))
@@ -142,13 +166,6 @@ namespace Pemail.UI
                 return null;
             }
 
-            string pwd = PwdBox.Password;
-            if (_editing == null && string.IsNullOrEmpty(pwd))
-            {
-                error = "Введите пароль приложения.";
-                return null;
-            }
-
             AccountConfig target = _editing ?? new AccountConfig();
             target.Provider = (MailProvider)Math.Max(0, CmbProvider.SelectedIndex);
             target.Email = email;
@@ -159,6 +176,26 @@ namespace Pemail.UI
             target.SmtpPort = smtpPort;
             target.SmtpImplicitTls = ChkImplicitTls.IsChecked == true;
             target.MarkReadOnServer = ChkMarkRead.IsChecked == true;
+            target.AuthMode = ChkOAuth.IsChecked == true ? MailAuthMode.GoogleOAuth : MailAuthMode.Password;
+
+            if (!requireCredentials) return target;
+
+            if (target.UsesOAuth)
+            {
+                if (string.IsNullOrEmpty(target.EncryptedRefreshToken))
+                {
+                    error = "Сначала нажмите «Войти через Google» — без этого подключение невозможно.";
+                    return null;
+                }
+                return target;
+            }
+
+            string pwd = PwdBox.Password;
+            if (string.IsNullOrEmpty(pwd) && string.IsNullOrEmpty(target.EncryptedPassword))
+            {
+                error = "Введите пароль приложения.";
+                return null;
+            }
             if (!string.IsNullOrEmpty(pwd))
             {
                 target.SetPassword(pwd);
@@ -176,11 +213,12 @@ namespace Pemail.UI
                 return;
             }
 
-            if (_editing == null)
+            if (!_store.Accounts.Contains(cfg))
             {
                 _store.Accounts.Add(cfg);
-                _editing = cfg;
             }
+            _editing = cfg;
+            SaveOAuthClientFields();
 
             _store.SaveAccounts();
             Changed = true;
@@ -203,16 +241,11 @@ namespace Pemail.UI
             TxtStatus.Text = "Подключение к " + cfg.ImapHost + "...";
             try
             {
-                string host = cfg.ImapHost;
-                int port = cfg.ImapPort;
-                string email = cfg.Email;
-                string pwd = cfg.GetPassword();
-
                 string summary = await Task.Run(() =>
                 {
                     using (ImapClient imap = new ImapClient())
                     {
-                        imap.ConnectAndLogin(host, port, email, pwd);
+                        imap.Connect(cfg);
                         var folders = imap.ListFolders();
                         long usedKb, limitKb;
                         bool hasQ = imap.TryGetQuota(out usedKb, out limitKb);
@@ -232,6 +265,133 @@ namespace Pemail.UI
             {
                 BtnTest.IsEnabled = true;
             }
+        }
+
+        private void ChkOAuth_Click(object sender, RoutedEventArgs e)
+        {
+            UpdateAuthModeUi();
+        }
+
+        private void UpdateAuthModeUi()
+        {
+            bool oauth = ChkOAuth.IsChecked == true;
+            PnlOAuth.Visibility = oauth ? Visibility.Visible : Visibility.Collapsed;
+            PwdBox.IsEnabled = !oauth;
+            TxtHint.Text = oauth
+                ? "Пароль приложения не нужен: доступ выдаётся через браузер, refresh-токен хранится в зашифрованном виде."
+                : "Для Gmail и Яндекса нужен пароль приложения (не основной пароль). Оставьте поле пустым при редактировании, чтобы не менять сохранённый пароль.";
+            UpdateOAuthStatus();
+        }
+
+        private void UpdateOAuthStatus()
+        {
+            if (ChkOAuth.IsChecked != true)
+            {
+                TxtOAuthStatus.Text = string.Empty;
+                BtnOAuthConnect.Content = "Войти через Google";
+                BtnOAuthSignOut.IsEnabled = false;
+                return;
+            }
+
+            bool connected = _editing != null && !string.IsNullOrEmpty(_editing.EncryptedRefreshToken);
+            BtnOAuthSignOut.IsEnabled = connected;
+            BtnOAuthConnect.Content = connected ? "Переподключить Google" : "Войти через Google";
+            TxtOAuthStatus.Text = connected
+                ? "Google подключён: вход на сервер идёт по OAuth, пароль не используется."
+                : "Вход через Google ещё не выполнен.";
+        }
+
+        private void LoadOAuthClientFields()
+        {
+            OAuthClientConfig client = OAuthClientConfig.Load();
+            TxtClientId.Text = client.ClientId ?? string.Empty;
+            PwdClientSecret.Password = client.ClientSecret ?? string.Empty;
+        }
+
+        private void SaveOAuthClientFields()
+        {
+            if (string.IsNullOrWhiteSpace(TxtClientId.Text) && string.IsNullOrEmpty(PwdClientSecret.Password))
+            {
+                return;
+            }
+            OAuthClientConfig client = new OAuthClientConfig();
+            client.ClientId = TxtClientId.Text.Trim();
+            client.ClientSecret = PwdClientSecret.Password;
+            client.Save();
+        }
+
+        private async void BtnOAuthConnect_Click(object sender, RoutedEventArgs e)
+        {
+            string err;
+            AccountConfig cfg = BuildFromForm(false, out err);
+            if (cfg == null)
+            {
+                TxtStatus.Text = err;
+                return;
+            }
+
+            SaveOAuthClientFields();
+            if (!OAuthClientConfig.Load().IsComplete)
+            {
+                TxtStatus.Text = "Заполните Client ID и Client Secret из Google Cloud Console.";
+                return;
+            }
+
+            BtnOAuthConnect.IsEnabled = false;
+            TxtStatus.Text = "Ожидаем подтверждения в браузере...";
+            try
+            {
+                string email = cfg.Email;
+                string refreshToken = await Task.Run(() => GoogleOAuth.AuthorizeInteractive(email));
+
+                cfg.SetRefreshToken(refreshToken);
+                cfg.SetPassword(string.Empty);
+                cfg.AuthMode = MailAuthMode.GoogleOAuth;
+                PwdBox.Password = string.Empty;
+                GoogleOAuth.ForgetAccessToken(cfg);
+                _editing = cfg;
+
+                if (!_store.Accounts.Contains(cfg))
+                {
+                    _store.Accounts.Add(cfg);
+                }
+                _store.SaveAccounts();
+
+                Changed = true;
+                RefreshList();
+                LstAccounts.SelectedItem = cfg;
+                ChkOAuth.IsChecked = true;
+                UpdateAuthModeUi();
+                TxtStatus.Text = "Вход через Google выполнен.";
+            }
+            catch (Exception ex)
+            {
+                TxtStatus.Text = "Ошибка: " + ex.Message;
+            }
+            finally
+            {
+                BtnOAuthConnect.IsEnabled = true;
+            }
+        }
+
+        private void BtnOAuthSignOut_Click(object sender, RoutedEventArgs e)
+        {
+            if (_editing == null) return;
+            if (MessageBox.Show("Отключить вход через Google для аккаунта \"" + _editing.DisplayName + "\"?\nПароль приложения при этом не меняется.",
+                "Вход через Google", MessageBoxButton.YesNo, MessageBoxImage.Question) != MessageBoxResult.Yes)
+            {
+                return;
+            }
+
+            _editing.EncryptedRefreshToken = string.Empty;
+            GoogleOAuth.ForgetAccessToken(_editing);
+            if (_store.Accounts.Contains(_editing))
+            {
+                _store.SaveAccounts();
+            }
+            Changed = true;
+            UpdateOAuthStatus();
+            TxtStatus.Text = "Вход через Google отключён.";
         }
 
         private void BtnClose_Click(object sender, RoutedEventArgs e)

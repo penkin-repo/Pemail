@@ -14,11 +14,12 @@ namespace Pemail.Net
         {
             string mixedBoundary = "----Pemail_Mix_" + Guid.NewGuid().ToString("N");
             string altBoundary = "----Pemail_Alt_" + Guid.NewGuid().ToString("N");
-            string msgId = "<" + Guid.NewGuid().ToString("N") + "@pemail.local>";
+            string senderDomain = ExtractDomain(fromEmail);
+            string msgId = "<" + Guid.NewGuid().ToString("N") + "@" + senderDomain + ">";
             StringBuilder sb = new StringBuilder();
-            sb.AppendFormat("From: {0} <{1}>\r\n", EncodeHeader(fromDisplay), fromEmail);
-            sb.AppendFormat("To: {0}\r\n", toList.Trim());
-            if (!string.IsNullOrWhiteSpace(ccList)) sb.AppendFormat("Cc: {0}\r\n", ccList.Trim());
+            sb.AppendFormat("From: {0}\r\n", FormatSingleAddressHeader(fromDisplay, fromEmail));
+            sb.AppendFormat("To: {0}\r\n", FormatAddressListHeader(toList));
+            if (!string.IsNullOrWhiteSpace(ccList)) sb.AppendFormat("Cc: {0}\r\n", FormatAddressListHeader(ccList));
             sb.AppendFormat("Subject: {0}\r\n", EncodeHeader(subject ?? string.Empty));
             DateTimeOffset now = DateTimeOffset.Now;
             string tzSign = now.Offset < TimeSpan.Zero ? "-" : "+";
@@ -27,8 +28,8 @@ namespace Pemail.Net
                 + tzSign + tzAbs.Hours.ToString("D2") + tzAbs.Minutes.ToString("D2");
             sb.AppendFormat("Date: {0}\r\n", rfcDate);
             sb.AppendFormat("Message-ID: {0}\r\n", msgId);
-            if (!string.IsNullOrWhiteSpace(inReplyTo)) sb.AppendFormat("In-Reply-To: {0}\r\n", inReplyTo.Trim());
-            if (!string.IsNullOrWhiteSpace(references)) sb.AppendFormat("References: {0}\r\n", references.Trim());
+            if (!string.IsNullOrWhiteSpace(inReplyTo)) sb.AppendFormat("In-Reply-To: {0}\r\n", inReplyTo.Replace("\r", " ").Replace("\n", " ").Trim());
+            if (!string.IsNullOrWhiteSpace(references)) sb.AppendFormat("References: {0}\r\n", references.Replace("\r", " ").Replace("\n", " ").Trim());
             sb.Append("MIME-Version: 1.0\r\n");
 
             bool hasHtml = !string.IsNullOrWhiteSpace(htmlBody);
@@ -106,7 +107,6 @@ namespace Pemail.Net
             public void ConnectAndAuth(AccountConfig account)
             {
                 Dispose();
-                string password = account.GetPassword();
                 _tcp = new TcpClient();
                 _tcp.ReceiveTimeout = 60000;
                 _tcp.SendTimeout = 60000;
@@ -123,8 +123,9 @@ namespace Pemail.Net
                 _reader = new StreamReader(_stream, Encoding.ASCII);
                 _writer = new StreamWriter(_stream, Encoding.ASCII) { NewLine = "\r\n", AutoFlush = true };
 
+                string ehloDomain = ExtractDomain(account.Email);
                 ExpectCode(_reader, 220);
-                _writer.WriteLine("EHLO pemail.local");
+                _writer.WriteLine("EHLO " + ehloDomain);
                 ExpectCode(_reader, 250);
 
                 if (!account.SmtpImplicitTls)
@@ -136,17 +137,58 @@ namespace Pemail.Net
                     _stream = ssl;
                     _reader = new StreamReader(_stream, Encoding.ASCII);
                     _writer = new StreamWriter(_stream, Encoding.ASCII) { NewLine = "\r\n", AutoFlush = true };
-                    _writer.WriteLine("EHLO pemail.local");
+                    _writer.WriteLine("EHLO " + ehloDomain);
                     ExpectCode(_reader, 250);
                 }
 
-                _writer.WriteLine("AUTH LOGIN");
-                ExpectCode(_reader, 334);
-                _writer.WriteLine(Convert.ToBase64String(Encoding.UTF8.GetBytes(account.Email)));
-                ExpectCode(_reader, 334);
-                _writer.WriteLine(Convert.ToBase64String(Encoding.UTF8.GetBytes(password)));
-                ExpectCode(_reader, 235);
+                if (account.UsesOAuth)
+                {
+                    AuthenticateXoauth2(account.Email, GoogleOAuth.GetAccessToken(account));
+                }
+                else
+                {
+                    _writer.WriteLine("AUTH LOGIN");
+                    ExpectCode(_reader, 334);
+                    _writer.WriteLine(Convert.ToBase64String(Encoding.UTF8.GetBytes(account.Email)));
+                    ExpectCode(_reader, 334);
+                    _writer.WriteLine(Convert.ToBase64String(Encoding.UTF8.GetBytes(account.GetPassword())));
+                    ExpectCode(_reader, 235);
+                }
                 _connected = true;
+            }
+
+            private void AuthenticateXoauth2(string email, string accessToken)
+            {
+                string payload = "user=" + (email ?? string.Empty)
+                    + "\u0001auth=Bearer " + (accessToken ?? string.Empty) + "\u0001\u0001";
+                string b64 = Convert.ToBase64String(Encoding.UTF8.GetBytes(payload));
+
+                _writer.WriteLine("AUTH XOAUTH2 " + b64);
+                string line = ReadSmtpLine();
+                if (line == null) throw new IOException("SMTP сервер закрыл соединение.");
+
+                if (line.StartsWith("334", StringComparison.Ordinal))
+                {
+                    // Сервер вернул SASL-ошибку — обмен нужно завершить пустой строкой.
+                    _writer.WriteLine(string.Empty);
+                    line = ReadSmtpLine();
+                }
+                if (line == null) throw new IOException("SMTP сервер закрыл соединение.");
+                if (!line.StartsWith("235", StringComparison.Ordinal))
+                {
+                    throw new IOException("Ошибка входа через Google (SMTP): " + line
+                        + ". Откройте «Аккаунты» и нажмите «Войти через Google».");
+                }
+            }
+
+            private string ReadSmtpLine()
+            {
+                string line = _reader.ReadLine();
+                while (line != null && line.Length >= 4 && line[3] == '-')
+                {
+                    line = _reader.ReadLine();
+                }
+                return line;
             }
 
             public bool IsConnected
@@ -157,14 +199,31 @@ namespace Pemail.Net
             public void SendMessage(string fromEmail, List<string> recipients, byte[] rawMime)
             {
                 if (!IsConnected) throw new IOException("Нет активного SMTP-соединения.");
+                if (recipients == null || recipients.Count == 0)
+                {
+                    throw new IOException("Не указан ни один получатель письма.");
+                }
 
-                _writer.WriteLine("MAIL FROM:<" + fromEmail + ">");
-                ExpectCode(_reader, 250);
-
+                List<string> validRecipients = new List<string>();
+                HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 foreach (string rcpt in recipients)
                 {
                     string addr = ExtractEmailAddress(rcpt);
-                    if (string.IsNullOrEmpty(addr)) continue;
+                    if (IsValidEmailAddress(addr) && seen.Add(addr))
+                    {
+                        validRecipients.Add(addr);
+                    }
+                }
+                if (validRecipients.Count == 0)
+                {
+                    throw new IOException("Не найдено ни одного корректного email-адреса получателя.");
+                }
+
+                _writer.WriteLine("MAIL FROM:<" + ExtractEmailAddress(fromEmail) + ">");
+                ExpectCode(_reader, 250);
+
+                foreach (string addr in validRecipients)
+                {
                     _writer.WriteLine("RCPT TO:<" + addr + ">");
                     ExpectCode(_reader, 250);
                 }
@@ -223,11 +282,15 @@ namespace Pemail.Net
         {
             List<string> list = new List<string>();
             if (string.IsNullOrWhiteSpace(input)) return list;
-            string[] parts = input.Split(new char[] { ',', ';' }, StringSplitOptions.RemoveEmptyEntries);
+            HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            string[] parts = input.Split(new char[] { ',', ';', '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
             foreach (string p in parts)
             {
                 string addr = ExtractEmailAddress(p);
-                if (!string.IsNullOrEmpty(addr)) list.Add(addr);
+                if (IsValidEmailAddress(addr) && seen.Add(addr))
+                {
+                    list.Add(addr);
+                }
             }
             return list;
         }
@@ -238,7 +301,120 @@ namespace Pemail.Net
             int lt = raw.IndexOf('<');
             int gt = raw.IndexOf('>');
             if (lt >= 0 && gt > lt) return raw.Substring(lt + 1, gt - lt - 1).Trim();
-            return raw.Trim();
+            string trimmed = raw.Trim();
+            if (IsValidEmailAddress(trimmed)) return trimmed;
+            string[] tokens = trimmed.Split(new char[] { ' ', '\t', '"', '\'', '(', ')' }, StringSplitOptions.RemoveEmptyEntries);
+            foreach (string tok in tokens)
+            {
+                string clean = tok.Trim('.', ',', ';', ':');
+                if (IsValidEmailAddress(clean)) return clean;
+            }
+            return trimmed;
+        }
+
+        public static bool IsValidEmailAddress(string addr)
+        {
+            if (string.IsNullOrWhiteSpace(addr)) return false;
+            if (addr.IndexOfAny(new char[] { ' ', '\t', '\r', '\n', '<', '>', ',', ';' }) >= 0) return false;
+            int at = addr.IndexOf('@');
+            if (at <= 0 || at != addr.LastIndexOf('@') || at >= addr.Length - 3) return false;
+            string domain = addr.Substring(at + 1);
+            int dot = domain.IndexOf('.');
+            if (dot <= 0 || dot >= domain.Length - 1) return false;
+            if (domain.EndsWith(".")) return false;
+            for (int i = 0; i < addr.Length; i++)
+            {
+                if (addr[i] < 33 || addr[i] > 126) return false;
+            }
+            return true;
+        }
+
+        private static string ExtractDomain(string email)
+        {
+            string addr = ExtractEmailAddress(email);
+            int at = addr.IndexOf('@');
+            if (at > 0 && at < addr.Length - 1)
+            {
+                string d = addr.Substring(at + 1).Trim();
+                if (!string.IsNullOrEmpty(d) && d.IndexOf('.') > 0) return d;
+            }
+            return "localhost.localdomain";
+        }
+
+        private static string FormatSingleAddressHeader(string displayName, string email)
+        {
+            string cleanEmail = ExtractEmailAddress(email);
+            string cleanName = (displayName ?? string.Empty).Replace("\r", " ").Replace("\n", " ").Trim();
+            if (string.IsNullOrEmpty(cleanName) || cleanName.Equals(cleanEmail, StringComparison.OrdinalIgnoreCase))
+            {
+                return cleanEmail;
+            }
+            return EncodeDisplayName(cleanName) + " <" + cleanEmail + ">";
+        }
+
+        private static string FormatAddressListHeader(string rawList)
+        {
+            if (string.IsNullOrWhiteSpace(rawList)) return string.Empty;
+            string[] parts = rawList.Split(new char[] { ',', ';', '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+            List<string> formatted = new List<string>();
+            foreach (string part in parts)
+            {
+                string trimmed = part.Trim();
+                if (string.IsNullOrEmpty(trimmed)) continue;
+
+                string email;
+                string name = string.Empty;
+                int lt = trimmed.IndexOf('<');
+                int gt = trimmed.IndexOf('>');
+                if (lt >= 0 && gt > lt)
+                {
+                    email = trimmed.Substring(lt + 1, gt - lt - 1).Trim();
+                    name = trimmed.Substring(0, lt).Trim(' ', '"', '\'');
+                }
+                else
+                {
+                    email = ExtractEmailAddress(trimmed);
+                }
+
+                if (!IsValidEmailAddress(email)) continue;
+                if (string.IsNullOrWhiteSpace(name) || name.Equals(email, StringComparison.OrdinalIgnoreCase))
+                {
+                    formatted.Add(email);
+                }
+                else
+                {
+                    formatted.Add(EncodeDisplayName(name) + " <" + email + ">");
+                }
+            }
+            return string.Join(", ", formatted);
+        }
+
+        private static string EncodeDisplayName(string name)
+        {
+            if (string.IsNullOrEmpty(name)) return string.Empty;
+            bool asciiOnly = true;
+            bool needsQuotes = false;
+            foreach (char c in name)
+            {
+                if (c > 127)
+                {
+                    asciiOnly = false;
+                    break;
+                }
+                if (c == ',' || c == ';' || c == ':' || c == '(' || c == ')' || c == '<' || c == '>' || c == '@' || c == '.' || c == '\\' || c == '"')
+                {
+                    needsQuotes = true;
+                }
+            }
+            if (!asciiOnly)
+            {
+                return "=?UTF-8?B?" + Convert.ToBase64String(Encoding.UTF8.GetBytes(name)) + "?=";
+            }
+            if (needsQuotes)
+            {
+                return "\"" + name.Replace("\\", "\\\\").Replace("\"", "\\\"") + "\"";
+            }
+            return name;
         }
 
         private static void ExpectCode(StreamReader reader, int expectedCode)

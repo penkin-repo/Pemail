@@ -28,7 +28,66 @@ namespace Pemail.Net
         private SslStream _ssl;
         private int _tagCounter;
 
+        /// <summary>
+        /// Подключается, выбирая способ входа по настройкам аккаунта:
+        /// пароль приложения или Google OAuth 2.0 (XOAUTH2).
+        /// </summary>
+        public void Connect(AccountConfig account)
+        {
+            if (account == null) throw new ArgumentNullException("account");
+            if (account.UsesOAuth)
+            {
+                ConnectAndLoginOAuth(account.ImapHost, account.ImapPort, account.Email, GoogleOAuth.GetAccessToken(account));
+            }
+            else
+            {
+                ConnectAndLogin(account.ImapHost, account.ImapPort, account.Email, account.GetPassword());
+            }
+        }
+
         public void ConnectAndLogin(string host, int port, string email, string password)
+        {
+            ConnectTls(host, port);
+
+            List<string> loginResp = SendCommand("LOGIN " + QuoteImap(email) + " " + QuoteImap(password));
+            EnsureOk(loginResp, "Ошибка входа IMAP (проверьте логин и пароль приложения)");
+        }
+
+        public void ConnectAndLoginOAuth(string host, int port, string email, string accessToken)
+        {
+            ConnectTls(host, port);
+
+            string payload = "user=" + (email ?? string.Empty)
+                + "\u0001auth=Bearer " + (accessToken ?? string.Empty) + "\u0001\u0001";
+            string b64 = Convert.ToBase64String(Encoding.UTF8.GetBytes(payload));
+
+            string tag = NextTag();
+            WriteLineAscii(tag + " AUTHENTICATE XOAUTH2");
+            string cont = ReadLineAscii();
+            if (cont == null || !cont.StartsWith("+", StringComparison.Ordinal))
+            {
+                throw new IOException("Сервер IMAP не принял XOAUTH2: " + cont);
+            }
+            WriteLineAscii(b64);
+
+            List<string> lines = new List<string>();
+            while (true)
+            {
+                string line = ReadLineAscii();
+                if (line == null) throw new IOException("Соединение IMAP закрыто сервером.");
+                lines.Add(line);
+                if (line.StartsWith("+", StringComparison.Ordinal))
+                {
+                    // Сервер вернул SASL-ошибку — пустая строка обязательна, иначе сессия повиснет.
+                    WriteLineAscii(string.Empty);
+                    continue;
+                }
+                if (line.StartsWith(tag + " ", StringComparison.OrdinalIgnoreCase)) break;
+            }
+            EnsureOk(lines, "Ошибка входа через Google (OAuth). Откройте «Аккаунты» и нажмите «Войти через Google»");
+        }
+
+        private void ConnectTls(string host, int port)
         {
             _tcp = new TcpClient();
             _tcp.ReceiveTimeout = 60000;
@@ -42,9 +101,6 @@ namespace Pemail.Net
             {
                 throw new IOException("Неожиданное приветствие IMAP: " + greeting);
             }
-
-            List<string> loginResp = SendCommand("LOGIN " + QuoteImap(email) + " " + QuoteImap(password));
-            EnsureOk(loginResp, "Ошибка входа IMAP (проверьте логин и пароль приложения)");
         }
 
         public List<MailFolderInfo> ListFolders()

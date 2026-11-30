@@ -29,6 +29,7 @@ namespace Pemail.UI
         private string _selectedAccountId;
         private string _selectedFolderDisplay;
         private bool _forceLocalOnly;
+        private bool _isDraftsView;
         private bool _suppressTreeSelection;
         private MailIndexEntry _currentEntry;
         private ParsedEmail _currentParsed;
@@ -86,6 +87,7 @@ namespace Pemail.UI
             public string AccountId { get; set; }
             public string FolderDisplay { get; set; }
             public bool LocalOnly { get; set; }
+            public bool IsDrafts { get; set; }
             public string Title { get; set; }
         }
 
@@ -380,6 +382,7 @@ namespace Pemail.UI
             string prevAcc = _selectedAccountId;
             string prevFolder = _selectedFolderDisplay;
             bool prevLocal = _forceLocalOnly;
+            bool prevDrafts = _isDraftsView;
 
             _suppressTreeSelection = true;
             try
@@ -403,7 +406,15 @@ namespace Pemail.UI
                 };
                 TreeFolders.Items.Add(archiveItem);
 
-                if (prevLocal) itemToSelect = archiveItem;
+                TreeViewItem draftsItem = new TreeViewItem
+                {
+                    Header = BuildTreeHeader("IconCompose", "#F59E0B", "Черновики", _store.Drafts.Count),
+                    Tag = new FolderTag { IsDrafts = true, Title = "Черновики" }
+                };
+                TreeFolders.Items.Add(draftsItem);
+
+                if (prevDrafts) itemToSelect = draftsItem;
+                else if (prevLocal) itemToSelect = archiveItem;
 
                 foreach (AccountConfig acc in _store.Accounts)
                 {
@@ -416,7 +427,7 @@ namespace Pemail.UI
                         IsExpanded = true
                     };
 
-                    if (!prevLocal && prevAcc == acc.Id && string.IsNullOrEmpty(prevFolder))
+                    if (!prevLocal && !prevDrafts && prevAcc == acc.Id && string.IsNullOrEmpty(prevFolder))
                     {
                         itemToSelect = accNode;
                     }
@@ -438,7 +449,7 @@ namespace Pemail.UI
                         };
                         accNode.Items.Add(fNode);
 
-                        if (!prevLocal && prevAcc == acc.Id && string.Equals(prevFolder, grp.Key, StringComparison.OrdinalIgnoreCase))
+                        if (!prevLocal && !prevDrafts && prevAcc == acc.Id && string.Equals(prevFolder, grp.Key, StringComparison.OrdinalIgnoreCase))
                         {
                             itemToSelect = fNode;
                         }
@@ -455,6 +466,7 @@ namespace Pemail.UI
                     _selectedAccountId = tag.AccountId;
                     _selectedFolderDisplay = tag.FolderDisplay;
                     _forceLocalOnly = tag.LocalOnly;
+                    _isDraftsView = tag.IsDrafts;
                     TxtListHeader.Text = tag.Title;
                 }
             }
@@ -486,6 +498,7 @@ namespace Pemail.UI
             _selectedAccountId = tag.AccountId;
             _selectedFolderDisplay = tag.FolderDisplay;
             _forceLocalOnly = tag.LocalOnly;
+            _isDraftsView = tag.IsDrafts;
             TxtListHeader.Text = tag.Title;
             RefreshMessageList();
         }
@@ -494,17 +507,26 @@ namespace Pemail.UI
         {
             bool onlyAtt = TglAtt.IsChecked == true;
             bool onlyLarge = TglLarge.IsChecked == true;
-            bool onlyLocal = _forceLocalOnly || (TglLocalOnly.IsChecked == true);
-            bool onlyOnServer = !_forceLocalOnly && (TglOnServer.IsChecked == true);
 
-            List<MailIndexEntry> items = _store.Query(
-                _selectedAccountId,
-                _selectedFolderDisplay,
-                TxtSearch.Text,
-                onlyAtt,
-                onlyLocal,
-                onlyOnServer,
-                onlyLarge);
+            List<MailIndexEntry> items;
+            if (_isDraftsView)
+            {
+                items = _store.QueryDrafts(TxtSearch.Text, onlyAtt, onlyLarge);
+            }
+            else
+            {
+                bool onlyLocal = _forceLocalOnly || (TglLocalOnly.IsChecked == true);
+                bool onlyOnServer = !_forceLocalOnly && (TglOnServer.IsChecked == true);
+
+                items = _store.Query(
+                    _selectedAccountId,
+                    _selectedFolderDisplay,
+                    TxtSearch.Text,
+                    onlyAtt,
+                    onlyLocal,
+                    onlyOnServer,
+                    onlyLarge);
+            }
 
             LstMessages.ItemsSource = items;
             TxtListCount.Text = items.Count + " шт.";
@@ -780,25 +802,47 @@ namespace Pemail.UI
             if (count > 1)
             {
                 PanelMultiActions.Visibility = Visibility.Visible;
-                TxtMultiSelected.Text = "Выбрано писем: " + count;
+                TxtMultiSelected.Text = (_isDraftsView ? "Выбрано черновиков: " : "Выбрано писем: ") + count;
                 int onServerCount = 0;
-                foreach (object o in LstMessages.SelectedItems)
+                int keepServerCount = 0;
+                if (!_isDraftsView)
                 {
-                    MailIndexEntry e = o as MailIndexEntry;
-                    if (e != null && e.OnServer && e.Uid > 0) onServerCount++;
+                    foreach (object o in LstMessages.SelectedItems)
+                    {
+                        MailIndexEntry e = o as MailIndexEntry;
+                        if (e != null && !e.IsDraft && e.OnServer && e.Uid > 0)
+                        {
+                            onServerCount++;
+                            if (!e.IsArchived) keepServerCount++;
+                        }
+                    }
                 }
+                BtnMultiArchiveKeep.Visibility = keepServerCount > 0 ? Visibility.Visible : Visibility.Collapsed;
+                BtnMultiArchiveKeep.Content = "В архив и оставить (" + keepServerCount + ")";
                 BtnMultiArchive.Visibility = onServerCount > 0 ? Visibility.Visible : Visibility.Collapsed;
-                BtnMultiArchive.Content = "В архив (" + onServerCount + ")";
+                BtnMultiArchive.Content = "В архив и удалить (" + onServerCount + ")";
                 BtnMultiDelete.Content = "Удалить (" + count + ")";
-                TxtBtnArchive.Text = "В архив (" + onServerCount + ")";
+                TxtBtnArchiveKeep.Text = "В архив и оставить (" + keepServerCount + ")";
+                TxtBtnArchive.Text = "В архив и удалить (" + onServerCount + ")";
                 TxtBtnDelete.Text = "Удалить (" + count + ")";
             }
             else
             {
                 PanelMultiActions.Visibility = Visibility.Collapsed;
+                TxtBtnArchiveKeep.Text = "В архив (оставить на сервере)";
                 TxtBtnArchive.Text = "В архив (убрать с сервера)";
                 TxtBtnDelete.Text = "Удалить";
             }
+            UpdateArchiveActionVisibility();
+        }
+
+        private void UpdateArchiveActionVisibility()
+        {
+            List<MailIndexEntry> selected = GetSelectedEntries();
+            bool canArchive = selected.Any(x => !x.IsDraft && x.OnServer && x.Uid > 0);
+            bool canKeepOnServer = selected.Any(x => !x.IsDraft && x.OnServer && x.Uid > 0 && !x.IsArchived);
+            BtnArchiveKeepServer.Visibility = canKeepOnServer ? Visibility.Visible : Visibility.Collapsed;
+            BtnArchiveSingle.Visibility = canArchive ? Visibility.Visible : Visibility.Collapsed;
         }
 
         private void LstMessages_SelectionChanged(object sender, SelectionChangedEventArgs e)
@@ -819,6 +863,73 @@ namespace Pemail.UI
                 e.Handled = true;
                 BtnDeleteForever_Click(sender, new RoutedEventArgs());
             }
+            else if (e.Key == Key.Enter && LstMessages.SelectedItems.Count == 1)
+            {
+                MailIndexEntry entry = LstMessages.SelectedItem as MailIndexEntry;
+                if (entry != null && entry.IsDraft)
+                {
+                    e.Handled = true;
+                    OpenDraftForEditing(entry.DraftId);
+                }
+            }
+        }
+
+        private void LstMessages_MouseDoubleClick(object sender, MouseButtonEventArgs e)
+        {
+            MailIndexEntry entry = LstMessages.SelectedItem as MailIndexEntry;
+            if (entry != null && entry.IsDraft)
+            {
+                OpenDraftForEditing(entry.DraftId);
+            }
+        }
+
+        private void LstMessages_ContextMenuOpening(object sender, ContextMenuEventArgs e)
+        {
+            MailIndexEntry sel = LstMessages.SelectedItem as MailIndexEntry;
+            bool isDraft = _isDraftsView || (sel != null && sel.IsDraft);
+            MenuEditDraft.Visibility = isDraft ? Visibility.Visible : Visibility.Collapsed;
+            MenuArchiveKeepItem.Visibility = isDraft ? Visibility.Collapsed : Visibility.Visible;
+            MenuArchiveItem.Visibility = isDraft ? Visibility.Collapsed : Visibility.Visible;
+            MenuSepExport.Visibility = isDraft ? Visibility.Collapsed : Visibility.Visible;
+            MenuExportEmlItem.Visibility = isDraft ? Visibility.Collapsed : Visibility.Visible;
+            MenuDeleteItem.Header = isDraft ? "Удалить черновик" : "Удалить полностью (с сервера и локально)";
+        }
+
+        private void BtnEditDraft_Click(object sender, RoutedEventArgs e)
+        {
+            MailIndexEntry target = (_currentEntry != null && _currentEntry.IsDraft)
+                ? _currentEntry
+                : (LstMessages.SelectedItem as MailIndexEntry);
+            if (target != null && target.IsDraft)
+            {
+                OpenDraftForEditing(target.DraftId);
+            }
+        }
+
+        private void OpenDraftForEditing(string draftId)
+        {
+            DraftEntry draft = _store.GetDraftById(draftId);
+            if (draft == null)
+            {
+                MessageBox.Show("Черновик не найден.", "Черновики", MessageBoxButton.OK, MessageBoxImage.Information);
+                RebuildFolderTree();
+                RefreshMessageList();
+                return;
+            }
+            if (_store.Accounts.Count == 0)
+            {
+                MessageBox.Show("Сначала добавьте аккаунт через «Аккаунты».", "Черновики", MessageBoxButton.OK, MessageBoxImage.Information);
+                return;
+            }
+
+            ComposeWindow win = new ComposeWindow(
+                _store, null, null, null, null, null, null, null, false,
+                null, null, null, null, draft)
+            {
+                Owner = this
+            };
+            win.ShowDialog();
+            HandleComposeClosed(win);
         }
 
         private void ClearPreview()
@@ -840,6 +951,12 @@ namespace Pemail.UI
             _currentEntry = entry;
             _allowExternalImages = allowExternalImages;
 
+            if (entry.IsDraft)
+            {
+                OpenDraftPreview(entry);
+                return;
+            }
+
             byte[] raw = _store.ReadRawEml(entry);
             if (raw == null)
             {
@@ -856,6 +973,12 @@ namespace Pemail.UI
             TxtEmptyPreview.Visibility = Visibility.Collapsed;
             BrowserBody.Visibility = Visibility.Visible;
 
+            BtnEditDraft.Visibility = Visibility.Collapsed;
+            BtnReply.Visibility = Visibility.Visible;
+            BtnReplyAll.Visibility = Visibility.Visible;
+            BtnForward.Visibility = Visibility.Visible;
+            BtnExportEml.Visibility = Visibility.Visible;
+
             TxtMailSubject.Text = string.IsNullOrWhiteSpace(_currentParsed.Subject) ? "(без темы)" : _currentParsed.Subject;
             string dateStr = entry.DateUtc.ToLocalTime().ToString("dd.MM.yyyy HH:mm");
             string statusStr = !entry.OnServer
@@ -868,15 +991,105 @@ namespace Pemail.UI
                 entry.SizeShort,
                 statusStr);
 
-            BtnArchiveSingle.Visibility = (entry.OnServer && entry.Uid > 0) || LstMessages.SelectedItems.Count > 1
-                ? Visibility.Visible
-                : Visibility.Collapsed;
+            UpdateArchiveActionVisibility();
             BtnLoadImages.Visibility = !allowExternalImages ? Visibility.Visible : Visibility.Collapsed;
 
             BuildAttachmentPreviewCards(_currentParsed.Attachments);
 
             _browserDocLoaded = false;
             string safeHtml = MimeParser.BuildSafeHtml(_currentParsed, allowExternalImages, ThemeManager.IsDark);
+            BrowserBody.NavigateToString(safeHtml);
+        }
+
+        private void OpenDraftPreview(MailIndexEntry entry)
+        {
+            DraftEntry draft = _store.GetDraftById(entry.DraftId);
+            if (draft == null)
+            {
+                PanelHeader.Visibility = Visibility.Collapsed;
+                PanelAttachmentsBar.Visibility = Visibility.Collapsed;
+                BrowserBody.Visibility = Visibility.Collapsed;
+                TxtEmptyPreview.Text = "Черновик не найден.";
+                TxtEmptyPreview.Visibility = Visibility.Visible;
+                return;
+            }
+
+            AccountConfig acc = _store.Accounts.FirstOrDefault(a => a.Id == draft.AccountId);
+            string fromDisplay = acc != null ? acc.DisplayName + " <" + acc.Email + ">" : "(аккаунт по умолчанию)";
+            string toDisplay;
+            if (draft.IsBatchMode)
+            {
+                toDisplay = string.IsNullOrWhiteSpace(draft.BatchTo)
+                    ? "(пустой список рассылки)"
+                    : "Рассылка: " + draft.BatchTo.Replace("\r\n", ", ").Replace("\n", ", ").Trim();
+                if (toDisplay.Length > 180) toDisplay = toDisplay.Substring(0, 180) + "…";
+            }
+            else
+            {
+                toDisplay = string.IsNullOrWhiteSpace(draft.To) ? "(не указан)" : draft.To.Trim();
+            }
+
+            ParsedEmail parsed = new ParsedEmail();
+            parsed.From = fromDisplay;
+            parsed.To = toDisplay;
+            parsed.Cc = draft.Cc;
+            parsed.Subject = string.IsNullOrWhiteSpace(draft.Subject) ? "(без темы)" : draft.Subject;
+            parsed.DateUtc = draft.UpdatedUtc;
+            parsed.HtmlBody = !string.IsNullOrWhiteSpace(draft.BodyHtmlPreview) ? draft.BodyHtmlPreview : null;
+            string combinedPlain = draft.BodyPlain ?? string.Empty;
+            if (!string.IsNullOrEmpty(draft.ForwardedPlain))
+            {
+                combinedPlain = string.IsNullOrWhiteSpace(combinedPlain)
+                    ? draft.ForwardedPlain
+                    : (combinedPlain + "\r\n\r\n" + draft.ForwardedPlain);
+            }
+            parsed.TextBody = combinedPlain;
+
+            if (draft.Attachments != null)
+            {
+                foreach (string path in draft.Attachments)
+                {
+                    if (string.IsNullOrWhiteSpace(path) || !File.Exists(path)) continue;
+                    try
+                    {
+                        byte[] data = File.ReadAllBytes(path);
+                        parsed.Attachments.Add(new ParsedAttachment
+                        {
+                            FileName = IOPath.GetFileName(path),
+                            Data = data,
+                            IsInline = false
+                        });
+                    }
+                    catch { }
+                }
+            }
+
+            _currentParsed = parsed;
+            PanelHeader.Visibility = Visibility.Visible;
+            TxtEmptyPreview.Visibility = Visibility.Collapsed;
+            BrowserBody.Visibility = Visibility.Visible;
+
+            BtnEditDraft.Visibility = Visibility.Visible;
+            BtnReply.Visibility = Visibility.Collapsed;
+            BtnReplyAll.Visibility = Visibility.Collapsed;
+            BtnForward.Visibility = Visibility.Collapsed;
+            BtnExportEml.Visibility = Visibility.Collapsed;
+            BtnLoadImages.Visibility = Visibility.Collapsed;
+            BtnArchiveKeepServer.Visibility = Visibility.Collapsed;
+            BtnArchiveSingle.Visibility = Visibility.Collapsed;
+
+            TxtMailSubject.Text = parsed.Subject;
+            string dateStr = draft.UpdatedUtc.ToLocalTime().ToString("dd.MM.yyyy HH:mm");
+            string ccPart = !draft.IsBatchMode && !string.IsNullOrWhiteSpace(draft.Cc)
+                ? "   |   Копия: " + draft.Cc.Trim()
+                : string.Empty;
+            TxtMailMeta.Text = string.Format("От: {0}\nКому: {1}{2}   |   Сохранён: {3}   |   локальный черновик",
+                fromDisplay, toDisplay, ccPart, dateStr);
+
+            BuildAttachmentPreviewCards(parsed.Attachments);
+
+            _browserDocLoaded = false;
+            string safeHtml = MimeParser.BuildSafeHtml(parsed, false, ThemeManager.IsDark);
             BrowserBody.NavigateToString(safeHtml);
         }
 
@@ -1092,6 +1305,40 @@ namespace Pemail.UI
             }
         }
 
+        private void BtnArchiveKeepServer_Click(object sender, RoutedEventArgs e)
+        {
+            List<MailIndexEntry> selected = GetSelectedEntries()
+                .Where(x => x.OnServer && x.Uid > 0 && !x.IsArchived && _store.VerifyLocalCopy(x))
+                .ToList();
+            if (selected.Count == 0)
+            {
+                MessageBox.Show("Выбранные письма уже закреплены в архиве или не имеют подтверждённой локальной копии.",
+                    "В архив без удаления с сервера", MessageBoxButton.OK, MessageBoxImage.Information);
+                return;
+            }
+
+            try
+            {
+                foreach (MailIndexEntry entry in selected)
+                {
+                    entry.IsArchived = true;
+                }
+                _store.SaveIndex();
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show("Ошибка сохранения локального архива: " + ex.Message,
+                    "В архив", MessageBoxButton.OK, MessageBoxImage.Error);
+                return;
+            }
+
+            TxtStatusBar.Text = "В локальном архиве закреплено писем: " + selected.Count + " (на сервере оставлены).";
+            RebuildFolderTree();
+            RefreshMessageList();
+            UpdateQuotaBar();
+            if (_currentEntry != null) OpenMessagePreview(_currentEntry, _allowExternalImages);
+        }
+
         private async void BtnArchiveSingle_Click(object sender, RoutedEventArgs e)
         {
             List<MailIndexEntry> selected = GetSelectedEntries()
@@ -1111,9 +1358,11 @@ namespace Pemail.UI
                 return;
             }
 
+            BtnArchiveKeepServer.IsEnabled = false;
+            BtnMultiArchiveKeep.IsEnabled = false;
             BtnArchiveSingle.IsEnabled = false;
             BtnMultiArchive.IsEnabled = false;
-            PrgSync.Visibility = Visibility.Visible;
+            SetSyncProgressActive(true);
             TxtStatusBar.Text = "Архивация и удаление с сервера (" + selected.Count + " шт.)...";
 
             try
@@ -1127,7 +1376,7 @@ namespace Pemail.UI
 
                         using (ImapClient imap = new ImapClient())
                         {
-                            imap.ConnectAndLogin(acc.ImapHost, acc.ImapPort, acc.Email, acc.GetPassword());
+                            imap.Connect(acc);
                             List<MailFolderInfo> folders = imap.ListFolders();
                             MailFolderInfo trash = folders.FirstOrDefault(f => f.IsTrash && f.IsSelectable);
                             string trashRaw = trash != null ? trash.RawName : null;
@@ -1164,7 +1413,9 @@ namespace Pemail.UI
             }
             finally
             {
-                PrgSync.Visibility = Visibility.Collapsed;
+                SetSyncProgressActive(false);
+                BtnArchiveKeepServer.IsEnabled = true;
+                BtnMultiArchiveKeep.IsEnabled = true;
                 BtnArchiveSingle.IsEnabled = true;
                 BtnMultiArchive.IsEnabled = true;
             }
@@ -1174,6 +1425,27 @@ namespace Pemail.UI
         {
             List<MailIndexEntry> selected = GetSelectedEntries();
             if (selected.Count == 0) return;
+
+            List<MailIndexEntry> selectedDrafts = selected.Where(x => x.IsDraft).ToList();
+            if (selectedDrafts.Count > 0)
+            {
+                string draftPrompt = selectedDrafts.Count == 1
+                    ? "Удалить выбранный черновик?"
+                    : string.Format("Удалить выбранные черновики ({0} шт.)?", selectedDrafts.Count);
+                if (MessageBox.Show(draftPrompt, "Удаление черновиков", MessageBoxButton.YesNo, MessageBoxImage.Question) != MessageBoxResult.Yes)
+                {
+                    return;
+                }
+                foreach (MailIndexEntry d in selectedDrafts)
+                {
+                    _store.DeleteDraft(d.DraftId);
+                }
+                ClearPreview();
+                RebuildFolderTree();
+                RefreshMessageList();
+                TxtStatusBar.Text = "Удалено черновиков: " + selectedDrafts.Count + ".";
+                return;
+            }
 
             bool anyOnServer = selected.Any(x => x.OnServer && x.Uid > 0);
             string msg = selected.Count == 1
@@ -1191,7 +1463,7 @@ namespace Pemail.UI
 
             BtnDeleteForever.IsEnabled = false;
             BtnMultiDelete.IsEnabled = false;
-            PrgSync.Visibility = Visibility.Visible;
+            SetSyncProgressActive(true);
             TxtStatusBar.Text = "Удаление (" + selected.Count + " шт.)...";
 
             try
@@ -1208,7 +1480,7 @@ namespace Pemail.UI
 
                             using (ImapClient imap = new ImapClient())
                             {
-                                imap.ConnectAndLogin(acc.ImapHost, acc.ImapPort, acc.Email, acc.GetPassword());
+                                imap.Connect(acc);
                                 List<MailFolderInfo> folders = imap.ListFolders();
                                 MailFolderInfo trash = folders.FirstOrDefault(f => f.IsTrash && f.IsSelectable);
                                 string trashRaw = trash != null ? trash.RawName : null;
@@ -1245,7 +1517,7 @@ namespace Pemail.UI
             }
             finally
             {
-                PrgSync.Visibility = Visibility.Collapsed;
+                SetSyncProgressActive(false);
                 BtnDeleteForever.IsEnabled = true;
                 BtnMultiDelete.IsEnabled = true;
             }
@@ -1335,36 +1607,159 @@ namespace Pemail.UI
             string subj = _currentParsed.Subject.StartsWith("Fwd:", StringComparison.OrdinalIgnoreCase)
                 ? _currentParsed.Subject
                 : "Fwd: " + _currentParsed.Subject;
-            string quote = "\r\n\r\n---------- Пересылаемое письмо ----------\r\nОт: " + _currentParsed.From +
-                           "\r\nКому: " + _currentParsed.To +
-                           "\r\nТема: " + _currentParsed.Subject + "\r\n\r\n" +
-                           MimeParser.ExtractPlainTextForSearch(_currentParsed);
-            OpenCompose(acc, string.Empty, string.Empty, subj, quote, null, null);
+
+            string dateStr = _currentEntry.DateUtc != default(DateTime)
+                ? _currentEntry.DateUtc.ToLocalTime().ToString("dd.MM.yyyy HH:mm")
+                : string.Empty;
+
+            string plainHeader = "---------- Пересылаемое письмо ----------\r\n" +
+                                 "От: " + _currentParsed.From + "\r\n" +
+                                 "Кому: " + _currentParsed.To + "\r\n" +
+                                 (!string.IsNullOrEmpty(dateStr) ? "Дата: " + dateStr + "\r\n" : string.Empty) +
+                                 "Тема: " + _currentParsed.Subject + "\r\n\r\n";
+            string readablePlain = MimeParser.ExtractReadablePlainText(_currentParsed);
+            string forwardedPlain = plainHeader + readablePlain;
+
+            string forwardedHtml = null;
+            if (!string.IsNullOrWhiteSpace(_currentParsed.HtmlBody))
+            {
+                string inner = MimeParser.ExtractBodyInnerHtml(_currentParsed.HtmlBody);
+                if (!string.IsNullOrWhiteSpace(inner))
+                {
+                    string htmlHeader =
+                        "<div style=\"margin-top:12px;padding-top:10px;border-top:1px solid #cbd5e1;font-family:Segoe UI,Arial,sans-serif;font-size:12px;color:#475569;\">" +
+                        "<b>---------- Пересылаемое письмо ----------</b><br>" +
+                        "<b>От:</b> " + System.Net.WebUtility.HtmlEncode(_currentParsed.From ?? string.Empty) + "<br>" +
+                        "<b>Кому:</b> " + System.Net.WebUtility.HtmlEncode(_currentParsed.To ?? string.Empty) + "<br>" +
+                        (!string.IsNullOrEmpty(dateStr) ? "<b>Дата:</b> " + System.Net.WebUtility.HtmlEncode(dateStr) + "<br>" : string.Empty) +
+                        "<b>Тема:</b> " + System.Net.WebUtility.HtmlEncode(_currentParsed.Subject ?? string.Empty) +
+                        "</div>" +
+                        "<div style=\"margin-top:10px;\">" + inner + "</div>";
+                    forwardedHtml = htmlHeader;
+                }
+            }
+
+            List<string> tempFiles = new List<string>();
+            List<ParsedAttachment> visibleAtts = _currentParsed.Attachments != null
+                ? _currentParsed.Attachments.Where(a => !a.IsInline && a.Data != null).ToList()
+                : new List<ParsedAttachment>();
+            if (visibleAtts.Count > 0)
+            {
+                try
+                {
+                    string fwdDir = IOPath.Combine(IOPath.GetTempPath(), "PemailForward", Guid.NewGuid().ToString("N").Substring(0, 8));
+                    Directory.CreateDirectory(fwdDir);
+                    foreach (ParsedAttachment att in visibleAtts)
+                    {
+                        string safeName = string.IsNullOrWhiteSpace(att.FileName) ? "attachment.bin" : IOPath.GetFileName(att.FileName);
+                        string targetPath = IOPath.Combine(fwdDir, safeName);
+                        int suffix = 1;
+                        while (File.Exists(targetPath))
+                        {
+                            targetPath = IOPath.Combine(fwdDir, IOPath.GetFileNameWithoutExtension(safeName) + "_" + suffix + IOPath.GetExtension(safeName));
+                            suffix++;
+                        }
+                        File.WriteAllBytes(targetPath, att.Data);
+                        tempFiles.Add(targetPath);
+                    }
+                }
+                catch { }
+            }
+
+            if (!string.IsNullOrEmpty(forwardedHtml))
+            {
+                OpenCompose(acc, string.Empty, string.Empty, subj, string.Empty, null, null, false, forwardedHtml, forwardedPlain, tempFiles, tempFiles);
+            }
+            else
+            {
+                OpenCompose(acc, string.Empty, string.Empty, subj, "\r\n\r\n" + forwardedPlain, null, null, false, null, null, tempFiles, tempFiles);
+            }
         }
 
         private static string BuildQuote(ParsedEmail email)
         {
-            string plain = MimeParser.ExtractPlainTextForSearch(email);
-            return "\r\n\r\n--- " + email.From + " писал(а): ---\r\n> " + plain.Replace("\n", "\n> ");
+            string plain = MimeParser.ExtractReadablePlainText(email);
+            string normalized = (plain ?? string.Empty).Replace("\r\n", "\n").Replace('\r', '\n');
+            return "\r\n\r\n--- " + email.From + " писал(а): ---\r\n> " + normalized.Replace("\n", "\r\n> ");
         }
 
-        private void OpenCompose(AccountConfig acc, string to, string cc, string subj, string body, string inReplyTo, string references = null, bool startInBatchMode = false)
+        private void OpenCompose(
+            AccountConfig acc,
+            string to,
+            string cc,
+            string subj,
+            string body,
+            string inReplyTo,
+            string references = null,
+            bool startInBatchMode = false,
+            string forwardedHtml = null,
+            string forwardedPlain = null,
+            List<string> initialAttachments = null,
+            List<string> tempAttachmentFiles = null)
         {
             if (_store.Accounts.Count == 0)
             {
                 MessageBox.Show("Сначала добавьте аккаунт через «Аккаунты».", "Отправка", MessageBoxButton.OK, MessageBoxImage.Information);
                 return;
             }
-            ComposeWindow win = new ComposeWindow(_store, acc, to, cc, subj, body, inReplyTo, references, startInBatchMode) { Owner = this };
-            win.ShowDialog();
-            if (win.SentSuccessfully)
+            ComposeWindow win = new ComposeWindow(
+                _store, acc, to, cc, subj, body, inReplyTo, references, startInBatchMode,
+                forwardedHtml, forwardedPlain, initialAttachments, tempAttachmentFiles)
             {
+                Owner = this
+            };
+            win.ShowDialog();
+            HandleComposeClosed(win);
+        }
+
+        private void HandleComposeClosed(ComposeWindow win)
+        {
+            if (win == null) return;
+            if (win.SentSuccessfully || win.DraftChanged)
+            {
+                string prevDraftId = (_currentEntry != null && _currentEntry.IsDraft) ? _currentEntry.DraftId : null;
                 RebuildFolderTree();
                 RefreshMessageList();
-                TxtStatusBar.Text = win.SentCount > 1
-                    ? string.Format("Рассылка завершена: отправлено писем — {0}.", win.SentCount)
-                    : "Письмо отправлено и сохранено.";
+                UpdateQuotaBar();
+
+                if (!string.IsNullOrEmpty(prevDraftId))
+                {
+                    DraftEntry stillExists = _store.GetDraftById(prevDraftId);
+                    if (stillExists != null)
+                    {
+                        OpenMessagePreview(ArchiveStore.DraftToIndexEntry(stillExists), false);
+                    }
+                    else
+                    {
+                        ClearPreview();
+                    }
+                }
             }
+
+            if (win.SentSuccessfully)
+            {
+                if (!string.IsNullOrEmpty(win.LastWarning))
+                {
+                    TxtStatusBar.Text = win.LastWarning;
+                    MessageBox.Show(win.LastWarning, "Отправка", MessageBoxButton.OK, MessageBoxImage.Warning);
+                }
+                else
+                {
+                    TxtStatusBar.Text = win.SentCount > 1
+                        ? string.Format("Рассылка завершена: отправлено писем — {0}.", win.SentCount)
+                        : "Письмо отправлено и сохранено.";
+                }
+            }
+            else if (win.DraftChanged)
+            {
+                TxtStatusBar.Text = "Черновик сохранён в «Черновики».";
+            }
+        }
+
+        private void SetSyncProgressActive(bool active)
+        {
+            PrgSync.Visibility = active ? Visibility.Visible : Visibility.Collapsed;
+            PrgSync.IsIndeterminate = active;
         }
 
         private void BtnSync_Click(object sender, RoutedEventArgs e)
@@ -1383,7 +1778,7 @@ namespace Pemail.UI
 
             _isSyncing = true;
             BtnSync.IsEnabled = false;
-            PrgSync.Visibility = Visibility.Visible;
+            SetSyncProgressActive(true);
             int totalDownloaded = 0;
             int totalReconciled = 0;
             Stopwatch sw = Stopwatch.StartNew();
@@ -1400,7 +1795,7 @@ namespace Pemail.UI
                         {
                             using (ImapClient imap = new ImapClient())
                             {
-                                imap.ConnectAndLogin(acc.ImapHost, acc.ImapPort, acc.Email, acc.GetPassword());
+                                imap.Connect(acc);
 
                                 List<MailFolderInfo> folders;
                                 if (fastInboxOnly)
@@ -1483,7 +1878,7 @@ namespace Pemail.UI
                 RebuildFolderTree();
                 RefreshMessageList();
                 UpdateQuotaBar();
-                if (_currentEntry != null && !_store.Entries.Contains(_currentEntry))
+                if (_currentEntry != null && !_currentEntry.IsDraft && !_store.Entries.Contains(_currentEntry))
                 {
                     ClearPreview();
                 }
@@ -1502,7 +1897,7 @@ namespace Pemail.UI
             {
                 _isSyncing = false;
                 BtnSync.IsEnabled = true;
-                PrgSync.Visibility = Visibility.Collapsed;
+                SetSyncProgressActive(false);
             }
         }
 

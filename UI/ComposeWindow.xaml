@@ -79,7 +79,7 @@
                          GotKeyboardFocus="RecipientBox_GotFocus" LostKeyboardFocus="RecipientBox_LostFocus"/>
 
                 <TextBlock Grid.Row="3" Grid.Column="0" Text="Тема:" VerticalAlignment="Center" Foreground="{DynamicResource TextMuted}" FontSize="12"/>
-                <TextBox x:Name="TxtSubject" Grid.Row="3" Grid.Column="1" Height="26" VerticalContentAlignment="Center" Padding="4,0"/>
+                <TextBox x:Name="TxtSubject" Grid.Row="3" Grid.Column="1" Height="26" VerticalContentAlignment="Center" Padding="4,0" TextChanged="Field_TextChanged"/>
 
                 <!-- Автоподсказка адресов -->
                 <Popup x:Name="PopupSuggest" StaysOpen="False" Placement="Bottom" AllowsTransparency="True">
@@ -139,6 +139,16 @@
             <DockPanel>
                 <CheckBox x:Name="ChkSaveOnServer" DockPanel.Dock="Left" Content="Сохранить копию в «Отправленные» на сервере" IsChecked="True" VerticalAlignment="Center" FontSize="12"/>
                 <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" Margin="12,0,0,0">
+                    <Button x:Name="BtnSaveDraft" Click="BtnSaveDraft_Click" Margin="0,0,6,0" ToolTip="Сохранить локальный черновик (Ctrl+S)">
+                        <StackPanel Orientation="Horizontal">
+                            <Viewbox Width="13" Height="13" Margin="0,0,5,0">
+                                <Canvas Width="24" Height="24">
+                                    <Path Data="{StaticResource IconCompose}" Stroke="#F59E0B" StrokeThickness="2" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"/>
+                                </Canvas>
+                            </Viewbox>
+                            <TextBlock Text="В черновик"/>
+                        </StackPanel>
+                    </Button>
                     <Button x:Name="BtnSend" Style="{StaticResource PrimaryButton}" Click="BtnSend_Click" Margin="0,0,6,0" ToolTip="Отправить письмо (Ctrl+Enter)">
                         <StackPanel Orientation="Horizontal">
                             <Viewbox Width="13" Height="13" Margin="0,0,5,0">
@@ -154,22 +164,26 @@
             </DockPanel>
         </StackPanel>
 
-        <Border Background="{DynamicResource BgInput}" BorderBrush="{DynamicResource BorderSubtle}" BorderThickness="1" CornerRadius="6">
-            <RichTextBox x:Name="TxtBody" AcceptsReturn="True" AcceptsTab="True"
-                         VerticalScrollBarVisibility="Auto" BorderThickness="0" Padding="10"
-                         FontFamily="Segoe UI" FontSize="13"
-                         IsDocumentEnabled="False" SpellCheck.IsEnabled="False"
-                         AutoWordSelection="False" UndoLimit="64"
-                         TextOptions.TextFormattingMode="Display"
-                         PreviewKeyDown="TxtBody_PreviewKeyDown"
-                         ToolTip="Вставка из Excel (Ctrl+V) автоматически оформляется в таблицу. Ctrl+Shift+V — вставить как обычный текст.">
-                <RichTextBox.Resources>
-                    <Style TargetType="{x:Type Paragraph}">
-                        <Setter Property="Margin" Value="0,0,0,4"/>
-                    </Style>
-                </RichTextBox.Resources>
-                <FlowDocument PagePadding="0" IsOptimalParagraphEnabled="False" IsHyphenationEnabled="False"/>
-            </RichTextBox>
+        <Border x:Name="PanelForwardPreview" DockPanel.Dock="Bottom" Visibility="Collapsed"
+                Background="{DynamicResource BgSubtle}" BorderBrush="{DynamicResource BorderSubtle}"
+                BorderThickness="1" CornerRadius="6" Padding="9,6" Margin="0,6,0,0">
+            <DockPanel>
+                <Button x:Name="BtnDetachForwardHtml" DockPanel.Dock="Right" Content="Преобразовать в текст"
+                        Padding="7,2" FontSize="11" Margin="8,0,0,0" Click="BtnDetachForwardHtml_Click"
+                        ToolTip="Вставить пересылаемое письмо как обычный текст для редактирования (оригинальное HTML-форматирование при этом не сохранится)"/>
+                <TextBlock x:Name="TxtForwardPreview" FontSize="11.5" Foreground="{DynamicResource TextSecondary}"
+                           VerticalAlignment="Center" TextWrapping="Wrap"/>
+            </DockPanel>
+        </Border>
+
+        <Border x:Name="BodyHost" Background="{DynamicResource BgInput}" BorderBrush="{DynamicResource BorderSubtle}" BorderThickness="1" CornerRadius="6">
+            <TextBox x:Name="TxtBodyPlain" AcceptsReturn="True" AcceptsTab="True" TextWrapping="Wrap"
+                     VerticalScrollBarVisibility="Auto" BorderThickness="0" Padding="10"
+                     FontFamily="Segoe UI" FontSize="13"
+                     SpellCheck.IsEnabled="False" UndoLimit="64"
+                     TextOptions.TextFormattingMode="Display"
+                     TextChanged="Field_TextChanged"
+                     PreviewKeyDown="TxtBodyPlain_PreviewKeyDown"/>
         </Border>
     </DockPanel>
 </Window>

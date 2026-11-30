@@ -18,6 +18,8 @@ namespace Pemail.Storage
         private readonly string _indexFile;
         private readonly string _contactsFile;
         private readonly string _listsFile;
+        private readonly string _draftsFile;
+        private readonly string _draftFilesDir;
         private readonly object _sync = new object();
         private readonly JavaScriptSerializer _json;
         private List<ContactEntry> _cachedAllContacts;
@@ -26,6 +28,7 @@ namespace Pemail.Storage
         public List<MailIndexEntry> Entries { get; private set; }
         public List<ContactEntry> Contacts { get; private set; }
         public List<MailingListEntry> MailingLists { get; private set; }
+        public List<DraftEntry> Drafts { get; private set; }
         public bool CompressArchive { get; set; }
 
         public string RootDirectory { get { return _rootDir; } }
@@ -38,6 +41,8 @@ namespace Pemail.Storage
             _indexFile = Path.Combine(_rootDir, "index.json");
             _contactsFile = Path.Combine(_rootDir, "contacts.json");
             _listsFile = Path.Combine(_rootDir, "lists.json");
+            _draftsFile = Path.Combine(_rootDir, "drafts.json");
+            _draftFilesDir = Path.Combine(_rootDir, "DraftFiles");
             _json = new JavaScriptSerializer();
             _json.MaxJsonLength = int.MaxValue;
             CompressArchive = true;
@@ -45,6 +50,7 @@ namespace Pemail.Storage
             Entries = new List<MailIndexEntry>();
             Contacts = new List<ContactEntry>();
             MailingLists = new List<MailingListEntry>();
+            Drafts = new List<DraftEntry>();
 
             Directory.CreateDirectory(_rootDir);
             Directory.CreateDirectory(_archiveDir);
@@ -53,6 +59,7 @@ namespace Pemail.Storage
 
         public void LoadAll()
         {
+            bool indexMigrated = false;
             lock (_sync)
             {
                 if (File.Exists(_accountsFile))
@@ -75,10 +82,28 @@ namespace Pemail.Storage
                         if (loaded != null)
                         {
                             Entries = loaded;
-                            // Миграция записей из предыдущей версии: если письма уже нет на сервере, считаем его архивным
+                            // Миграция записей из предыдущей версии:
+                            // 1) если письма уже нет на сервере, считаем его архивным
+                            // 2) если из-за старого бага у аккаунта с папкой "Sent" появились записи с FolderRaw="Sent" и FolderDisplay="Отправленные", объединяем их в "Sent"
+                            HashSet<string> accountsWithSent = new HashSet<string>();
                             foreach (MailIndexEntry e in Entries)
                             {
                                 if (!e.OnServer) e.IsArchived = true;
+                                if (string.Equals(e.FolderRaw, "Sent", StringComparison.OrdinalIgnoreCase) &&
+                                    string.Equals(e.FolderDisplay, "Sent", StringComparison.OrdinalIgnoreCase))
+                                {
+                                    accountsWithSent.Add(e.AccountId);
+                                }
+                            }
+                            foreach (MailIndexEntry e in Entries)
+                            {
+                                if (accountsWithSent.Contains(e.AccountId) &&
+                                    string.Equals(e.FolderRaw, "Sent", StringComparison.OrdinalIgnoreCase) &&
+                                    string.Equals(e.FolderDisplay, "Отправленные", StringComparison.OrdinalIgnoreCase))
+                                {
+                                    e.FolderDisplay = "Sent";
+                                    indexMigrated = true;
+                                }
                             }
                         }
                     }
@@ -107,7 +132,22 @@ namespace Pemail.Storage
                     catch { MailingLists = new List<MailingListEntry>(); }
                 }
 
+                if (File.Exists(_draftsFile))
+                {
+                    try
+                    {
+                        string text = File.ReadAllText(_draftsFile, Encoding.UTF8);
+                        List<DraftEntry> loaded = _json.Deserialize<List<DraftEntry>>(text);
+                        if (loaded != null) Drafts = loaded;
+                    }
+                    catch { Drafts = new List<DraftEntry>(); }
+                }
+
                 _cachedAllContacts = null;
+            }
+            if (indexMigrated)
+            {
+                SaveIndex();
             }
         }
 
@@ -192,6 +232,238 @@ namespace Pemail.Storage
                 MailingLists.RemoveAll(x => x.Id == id);
             }
             SaveMailingLists();
+        }
+
+        public void SaveDrafts()
+        {
+            lock (_sync)
+            {
+                string tmp = _draftsFile + ".tmp";
+                File.WriteAllText(tmp, _json.Serialize(Drafts), Encoding.UTF8);
+                ReplaceFile(tmp, _draftsFile);
+            }
+        }
+
+        public DraftEntry GetDraftById(string id)
+        {
+            if (string.IsNullOrEmpty(id)) return null;
+            lock (_sync)
+            {
+                return Drafts.FirstOrDefault(d => d.Id == id);
+            }
+        }
+
+        public DraftEntry UpsertDraft(DraftEntry draft)
+        {
+            if (draft == null) return null;
+            if (string.IsNullOrEmpty(draft.Id))
+            {
+                draft.Id = Guid.NewGuid().ToString("N").Substring(0, 12);
+            }
+            draft.UpdatedUtc = DateTime.UtcNow;
+
+            // Сохраняем временные вложения (например, из пересылаемых писем) в постоянную папку DraftFiles/{id}
+            string tempRoot = Path.GetFullPath(Path.GetTempPath()).TrimEnd('\\', '/') + Path.DirectorySeparatorChar;
+            string draftDir = Path.Combine(_draftFilesDir, draft.Id);
+            List<string> persistedAttachments = new List<string>();
+            if (draft.Attachments != null && draft.Attachments.Count > 0)
+            {
+                foreach (string srcPath in draft.Attachments)
+                {
+                    if (string.IsNullOrWhiteSpace(srcPath) || !File.Exists(srcPath)) continue;
+                    string fullSrc = Path.GetFullPath(srcPath);
+                    bool isInTemp = fullSrc.StartsWith(tempRoot, StringComparison.OrdinalIgnoreCase);
+                    if (isInTemp)
+                    {
+                        try
+                        {
+                            Directory.CreateDirectory(draftDir);
+                            string fileName = Path.GetFileName(fullSrc);
+                            string targetPath = Path.Combine(draftDir, fileName);
+                            int suffix = 1;
+                            while (File.Exists(targetPath) && !string.Equals(Path.GetFullPath(targetPath), fullSrc, StringComparison.OrdinalIgnoreCase))
+                            {
+                                targetPath = Path.Combine(draftDir, Path.GetFileNameWithoutExtension(fileName) + "_" + suffix + Path.GetExtension(fileName));
+                                suffix++;
+                            }
+                            if (!string.Equals(Path.GetFullPath(targetPath), fullSrc, StringComparison.OrdinalIgnoreCase))
+                            {
+                                File.Copy(fullSrc, targetPath, true);
+                            }
+                            persistedAttachments.Add(targetPath);
+                        }
+                        catch
+                        {
+                            persistedAttachments.Add(fullSrc);
+                        }
+                    }
+                    else
+                    {
+                        persistedAttachments.Add(fullSrc);
+                    }
+                }
+            }
+            draft.Attachments = persistedAttachments;
+
+            // Удаляем осиротевшие копии в DraftFiles/{id}, если пользователь убрал вложение из черновика
+            if (Directory.Exists(draftDir))
+            {
+                try
+                {
+                    HashSet<string> keepSet = new HashSet<string>(persistedAttachments, StringComparer.OrdinalIgnoreCase);
+                    foreach (string f in Directory.GetFiles(draftDir))
+                    {
+                        if (!keepSet.Contains(Path.GetFullPath(f)))
+                        {
+                            try { File.Delete(f); } catch { }
+                        }
+                    }
+                    if (Directory.GetFiles(draftDir).Length == 0)
+                    {
+                        try { Directory.Delete(draftDir, false); } catch { }
+                    }
+                }
+                catch { }
+            }
+
+            lock (_sync)
+            {
+                int idx = Drafts.FindIndex(d => d.Id == draft.Id);
+                if (idx >= 0) Drafts[idx] = draft;
+                else Drafts.Add(draft);
+                Drafts = Drafts.OrderByDescending(d => d.UpdatedUtc).ToList();
+            }
+            SaveDrafts();
+            return draft;
+        }
+
+        public void DeleteDraft(string id)
+        {
+            if (string.IsNullOrEmpty(id)) return;
+            lock (_sync)
+            {
+                Drafts.RemoveAll(d => d.Id == id);
+            }
+            SaveDrafts();
+
+            string draftDir = Path.Combine(_draftFilesDir, id);
+            if (Directory.Exists(draftDir))
+            {
+                try { Directory.Delete(draftDir, true); } catch { }
+            }
+        }
+
+        public List<MailIndexEntry> QueryDrafts(string search, bool onlyWithAttachments, bool onlyLarge)
+        {
+            List<MailIndexEntry> list = new List<MailIndexEntry>();
+            lock (_sync)
+            {
+                foreach (DraftEntry d in Drafts)
+                {
+                    MailIndexEntry item = DraftToIndexEntry(d);
+                    if (onlyWithAttachments && !item.HasAttachments) continue;
+                    if (onlyLarge && item.SizeBytes < 1024 * 1024) continue;
+                    list.Add(item);
+                }
+            }
+
+            if (!string.IsNullOrWhiteSpace(search))
+            {
+                List<SearchToken> tokens = SmartSearch.ParseQuery(search);
+                if (tokens.Count > 0)
+                {
+                    List<MailIndexEntry> exactMatches = new List<MailIndexEntry>();
+                    List<MailIndexEntry> fuzzyMatches = new List<MailIndexEntry>();
+                    foreach (MailIndexEntry entry in list)
+                    {
+                        bool allExact;
+                        if (SmartSearch.MatchEntry(entry, tokens, out allExact))
+                        {
+                            if (allExact) exactMatches.Add(entry);
+                            else fuzzyMatches.Add(entry);
+                        }
+                    }
+                    exactMatches.Sort(CompareByDateDesc);
+                    if (fuzzyMatches.Count > 0)
+                    {
+                        fuzzyMatches.Sort(CompareByDateDesc);
+                        exactMatches.AddRange(fuzzyMatches);
+                    }
+                    return exactMatches;
+                }
+            }
+
+            list.Sort(CompareByDateDesc);
+            return list;
+        }
+
+        public static MailIndexEntry DraftToIndexEntry(DraftEntry d)
+        {
+            MailIndexEntry e = new MailIndexEntry();
+            e.Id = "draft:" + d.Id;
+            e.DraftId = d.Id;
+            e.IsDraft = true;
+            e.AccountId = d.AccountId;
+            e.FolderRaw = "Drafts";
+            e.FolderDisplay = "Черновики";
+            e.OnServer = false;
+            e.IsArchived = true;
+            e.IsRead = true;
+            e.DateUtc = d.UpdatedUtc;
+
+            string recipientPreview;
+            if (d.IsBatchMode)
+            {
+                int lineCount = 0;
+                if (!string.IsNullOrWhiteSpace(d.BatchTo))
+                {
+                    string[] lines = d.BatchTo.Replace("\r\n", "\n").Replace('\r', '\n').Split('\n');
+                    foreach (string l in lines)
+                    {
+                        if (!string.IsNullOrWhiteSpace(l)) lineCount++;
+                    }
+                }
+                recipientPreview = lineCount > 0
+                    ? string.Format("Рассылка ({0} строк)", lineCount)
+                    : "Рассылка (пустой список)";
+            }
+            else
+            {
+                recipientPreview = !string.IsNullOrWhiteSpace(d.To)
+                    ? "Кому: " + d.To.Trim()
+                    : "(без получателя)";
+            }
+
+            e.From = recipientPreview;
+            e.To = d.IsBatchMode ? (d.BatchTo ?? string.Empty) : (d.To ?? string.Empty);
+            e.Subject = string.IsNullOrWhiteSpace(d.Subject) ? "(без темы)" : d.Subject.Trim();
+
+            long totalSize = 0;
+            if (!string.IsNullOrEmpty(d.BodyPlain)) totalSize += Encoding.UTF8.GetByteCount(d.BodyPlain);
+            if (!string.IsNullOrEmpty(d.ForwardedHtml)) totalSize += Encoding.UTF8.GetByteCount(d.ForwardedHtml);
+
+            e.Attachments = new List<AttachmentBadge>();
+            if (d.Attachments != null)
+            {
+                foreach (string path in d.Attachments)
+                {
+                    if (string.IsNullOrWhiteSpace(path)) continue;
+                    long fSize = 0;
+                    try
+                    {
+                        if (File.Exists(path)) fSize = new FileInfo(path).Length;
+                    }
+                    catch { }
+                    totalSize += fSize;
+                    e.Attachments.Add(AttachmentBadge.From(Path.GetFileName(path), fSize));
+                }
+            }
+            e.SizeBytes = totalSize;
+
+            string bodySearch = (d.BodyPlain ?? string.Empty) + "\n" + (d.ForwardedPlain ?? string.Empty);
+            e.SearchText = bodySearch;
+            e.Snippet = bodySearch.Length > 140 ? bodySearch.Substring(0, 140) + "…" : bodySearch;
+            return e;
         }
 
         public void RecordSentContacts(string toHeader, string ccHeader)
@@ -518,10 +790,33 @@ namespace Pemail.Storage
                 }
             }
 
+            List<MailIndexEntry> replacedPending = null;
             lock (_sync)
             {
+                if (uid > 0 && !string.IsNullOrWhiteSpace(parsed.MessageId))
+                {
+                    replacedPending = Entries.Where(e =>
+                        e.AccountId == accountId &&
+                        e.Uid == 0 &&
+                        string.Equals(e.FolderRaw, folderRaw, StringComparison.OrdinalIgnoreCase) &&
+                        string.Equals(e.MessageId, parsed.MessageId, StringComparison.OrdinalIgnoreCase)).ToList();
+                    foreach (MailIndexEntry dup in replacedPending)
+                    {
+                        Entries.Remove(dup);
+                    }
+                }
                 Entries.Add(entry);
                 _cachedAllContacts = null;
+            }
+            if (replacedPending != null)
+            {
+                foreach (MailIndexEntry dup in replacedPending)
+                {
+                    if (!string.Equals(dup.RelativePath, entry.RelativePath, StringComparison.OrdinalIgnoreCase))
+                    {
+                        TryDeleteLocalFile(dup);
+                    }
+                }
             }
             return entry;
         }

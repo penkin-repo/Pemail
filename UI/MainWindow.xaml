@@ -181,7 +181,7 @@
         <Border DockPanel.Dock="Bottom" Background="{DynamicResource BgPanel}" BorderBrush="{DynamicResource BorderSubtle}" BorderThickness="0,1,0,0" Padding="10,4">
             <DockPanel>
                 <TextBlock x:Name="TxtQuotaBar" DockPanel.Dock="Right" FontSize="11" Foreground="{DynamicResource TextSecondary}"/>
-                <ProgressBar x:Name="PrgSync" DockPanel.Dock="Left" Width="120" Height="10" Margin="0,0,8,0" Visibility="Collapsed" IsIndeterminate="True"/>
+                <ProgressBar x:Name="PrgSync" DockPanel.Dock="Left" Width="120" Height="10" Margin="0,0,8,0" Visibility="Collapsed" IsIndeterminate="False"/>
                 <TextBlock x:Name="TxtStatusBar" FontSize="11" Foreground="{DynamicResource TextMuted}" Text="Готово"/>
             </DockPanel>
         </Border>
@@ -219,13 +219,16 @@
                     <!-- Компактная полоса пакетных действий при выделении нескольких писем (Shift/Ctrl) -->
                     <Border x:Name="PanelMultiActions" DockPanel.Dock="Top" Background="{DynamicResource BgSubtle}"
                             BorderBrush="{DynamicResource BorderSubtle}" BorderThickness="0,0,0,1" Padding="8,5" Visibility="Collapsed">
-                        <DockPanel>
-                            <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
-                                <Button x:Name="BtnMultiArchive" Style="{StaticResource ArchiveButton}" Content="В архив" Click="BtnArchiveSingle_Click" Padding="7,3" FontSize="11" Margin="0,0,5,0"/>
+                        <StackPanel>
+                            <TextBlock x:Name="TxtMultiSelected" FontSize="11" FontWeight="SemiBold" Foreground="{DynamicResource AccentBrush}" Margin="0,0,0,4"/>
+                            <WrapPanel>
+                                <Button x:Name="BtnMultiArchiveKeep" Style="{StaticResource ArchiveButton}" Content="В архив и оставить" Click="BtnArchiveKeepServer_Click" Padding="7,3" FontSize="11" Margin="0,0,5,0"
+                                        ToolTip="Закрепить выбранные письма в локальном архиве, не удаляя их с сервера"/>
+                                <Button x:Name="BtnMultiArchive" Style="{StaticResource ArchiveButton}" Content="В архив и удалить" Click="BtnArchiveSingle_Click" Padding="7,3" FontSize="11" Margin="0,0,5,0"
+                                        ToolTip="Закрепить выбранные письма в локальном архиве и удалить их с сервера"/>
                                 <Button x:Name="BtnMultiDelete" Style="{StaticResource DangerButton}" Content="Удалить" Click="BtnDeleteForever_Click" Padding="7,3" FontSize="11"/>
-                            </StackPanel>
-                            <TextBlock x:Name="TxtMultiSelected" VerticalAlignment="Center" FontSize="11" FontWeight="SemiBold" Foreground="{DynamicResource AccentBrush}"/>
-                        </DockPanel>
+                            </WrapPanel>
+                        </StackPanel>
                     </Border>
 
                     <ListBox x:Name="LstMessages" BorderThickness="0"
@@ -234,13 +237,17 @@
                              VirtualizingStackPanel.IsVirtualizing="True"
                              VirtualizingStackPanel.VirtualizationMode="Recycling"
                              SelectionChanged="LstMessages_SelectionChanged"
+                             MouseDoubleClick="LstMessages_MouseDoubleClick"
+                             ContextMenuOpening="LstMessages_ContextMenuOpening"
                              KeyDown="LstMessages_KeyDown">
                         <ListBox.ContextMenu>
                             <ContextMenu>
-                                <MenuItem Header="В архив (убрать с сервера, оставить локально)" Click="BtnArchiveSingle_Click"/>
-                                <MenuItem Header="Удалить полностью (с сервера и локально)" Click="BtnDeleteForever_Click"/>
-                                <Separator/>
-                                <MenuItem Header="Экспортировать как .eml" Click="BtnExportEml_Click"/>
+                                <MenuItem x:Name="MenuEditDraft" Header="Редактировать черновик" Click="BtnEditDraft_Click" Visibility="Collapsed"/>
+                                <MenuItem x:Name="MenuArchiveKeepItem" Header="В архив (оставить на сервере)" Click="BtnArchiveKeepServer_Click"/>
+                                <MenuItem x:Name="MenuArchiveItem" Header="В архив (убрать с сервера, оставить локально)" Click="BtnArchiveSingle_Click"/>
+                                <MenuItem x:Name="MenuDeleteItem" Header="Удалить полностью (с сервера и локально)" Click="BtnDeleteForever_Click"/>
+                                <Separator x:Name="MenuSepExport"/>
+                                <MenuItem x:Name="MenuExportEmlItem" Header="Экспортировать как .eml" Click="BtnExportEml_Click"/>
                             </ContextMenu>
                         </ListBox.ContextMenu>
                         <ListBox.ItemContainerStyle>
@@ -325,7 +332,19 @@
                             <TextBlock x:Name="TxtMailMeta" FontSize="11" Foreground="{DynamicResource TextSecondary}" TextWrapping="Wrap" Margin="0,0,0,8"/>
 
                             <WrapPanel>
-                                <Button Click="BtnReply_Click" Margin="0,0,5,4" Padding="8,4" FontSize="11">
+                                <Button x:Name="BtnEditDraft" Style="{StaticResource PrimaryButton}" Click="BtnEditDraft_Click" Margin="0,0,5,4" Padding="9,4" FontSize="11" Visibility="Collapsed"
+                                        ToolTip="Открыть черновик для редактирования и отправки (или двойной клик по списку)">
+                                    <StackPanel Orientation="Horizontal">
+                                        <Viewbox Width="12" Height="12" Margin="0,0,4,0">
+                                            <Canvas Width="24" Height="24">
+                                                <Path Data="{StaticResource IconCompose}" Stroke="#FFFFFF" StrokeThickness="2.2" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"/>
+                                            </Canvas>
+                                        </Viewbox>
+                                        <TextBlock Text="Редактировать"/>
+                                    </StackPanel>
+                                </Button>
+
+                                <Button x:Name="BtnReply" Click="BtnReply_Click" Margin="0,0,5,4" Padding="8,4" FontSize="11">
                                     <StackPanel Orientation="Horizontal">
                                         <Viewbox Width="12" Height="12" Margin="0,0,4,0">
                                             <Canvas Width="24" Height="24">
@@ -336,9 +355,9 @@
                                     </StackPanel>
                                 </Button>
 
-                                <Button Content="Всем" Click="BtnReplyAll_Click" Margin="0,0,5,4" Padding="8,4" FontSize="11"/>
+                                <Button x:Name="BtnReplyAll" Content="Всем" Click="BtnReplyAll_Click" Margin="0,0,5,4" Padding="8,4" FontSize="11"/>
 
-                                <Button Click="BtnForward_Click" Margin="0,0,5,4" Padding="8,4" FontSize="11">
+                                <Button x:Name="BtnForward" Click="BtnForward_Click" Margin="0,0,5,4" Padding="8,4" FontSize="11">
                                     <StackPanel Orientation="Horizontal">
                                         <Viewbox Width="12" Height="12" Margin="0,0,4,0">
                                             <Canvas Width="24" Height="24">
@@ -349,7 +368,7 @@
                                     </StackPanel>
                                 </Button>
 
-                                <Button Click="BtnExportEml_Click" Margin="0,0,5,4" Padding="8,4" FontSize="11" ToolTip="Сохранить оригинал письма как .eml">
+                                <Button x:Name="BtnExportEml" Click="BtnExportEml_Click" Margin="0,0,5,4" Padding="8,4" FontSize="11" ToolTip="Сохранить оригинал письма как .eml">
                                     <StackPanel Orientation="Horizontal">
                                         <Viewbox Width="12" Height="12" Margin="0,0,4,0">
                                             <Canvas Width="24" Height="24">
@@ -368,6 +387,18 @@
                                             </Canvas>
                                         </Viewbox>
                                         <TextBlock Text="Картинки"/>
+                                    </StackPanel>
+                                </Button>
+
+                                <Button x:Name="BtnArchiveKeepServer" Style="{StaticResource ArchiveButton}" Click="BtnArchiveKeepServer_Click" Margin="0,0,5,4" Padding="8,4" FontSize="11"
+                                        ToolTip="Закрепить выбранные письма в локальном архиве на диске, но не удалять их с сервера">
+                                    <StackPanel Orientation="Horizontal">
+                                        <Viewbox Width="12" Height="12" Margin="0,0,4,0">
+                                            <Canvas Width="24" Height="24">
+                                                <Path Data="{StaticResource IconArchive}" Stroke="{DynamicResource ArchiveBtnFg}" StrokeThickness="2.2" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"/>
+                                            </Canvas>
+                                        </Viewbox>
+                                        <TextBlock x:Name="TxtBtnArchiveKeep" Text="В архив (оставить на сервере)"/>
                                     </StackPanel>
                                 </Button>
 

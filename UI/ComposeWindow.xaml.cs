@@ -8,7 +8,9 @@ using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
+using System.Windows.Automation.Peers;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
 using System.Windows.Documents;
 using System.Windows.Input;
 using System.Windows.Media;
@@ -19,30 +21,79 @@ using Pemail.Storage;
 
 namespace Pemail.UI
 {
+    internal sealed class FastRichTextBox : RichTextBox
+    {
+        protected override AutomationPeer OnCreateAutomationPeer()
+        {
+            // Отключаем тяжёлый RichTextBoxAutomationPeer в .NET 4.8,
+            // который на каждом нажатии клавиши пересчитывает дерево UI Automation и даёт лаг при печати
+            return null;
+        }
+    }
+
     public partial class ComposeWindow : Window
     {
         private readonly ArchiveStore _store;
         private readonly List<string> _attachments = new List<string>();
+        private readonly List<string> _tempAttachmentFiles = new List<string>();
         private readonly string _inReplyTo;
         private readonly string _references;
+        private string _forwardedHtml;
+        private string _forwardedPlain;
         private readonly System.Windows.Threading.DispatcherTimer _suggestTimer;
         private readonly System.Windows.Threading.DispatcherTimer _batchCountTimer;
+        private FastRichTextBox _richBody;
         private TextBox _activeRecipientBox;
         private bool _suggestShowIfEmpty;
         private bool _suppressSuggest;
         private bool _suppressListSelection;
         private bool _isBatchSending;
+        private bool _isSending;
         private volatile bool _cancelBatchRequested;
+        private string _draftId;
+        private bool _isDirty;
+        private bool _suppressDirty;
 
         public bool SentSuccessfully { get; private set; }
+        public bool DraftChanged { get; private set; }
+        public string CurrentDraftId { get { return _draftId; } }
         public int SentCount { get; private set; }
+        public string LastWarning { get; private set; }
 
-        public ComposeWindow(ArchiveStore store, AccountConfig defaultAccount, string to, string cc, string subject, string body, string inReplyTo, string references, bool startInBatchMode = false)
+        public ComposeWindow(
+            ArchiveStore store,
+            AccountConfig defaultAccount,
+            string to,
+            string cc,
+            string subject,
+            string body,
+            string inReplyTo,
+            string references,
+            bool startInBatchMode = false,
+            string forwardedHtml = null,
+            string forwardedPlain = null,
+            List<string> initialAttachments = null,
+            List<string> tempAttachmentFiles = null,
+            DraftEntry existingDraft = null)
         {
             InitializeComponent();
             _store = store;
-            _inReplyTo = inReplyTo;
-            _references = references;
+
+            if (existingDraft != null)
+            {
+                _draftId = existingDraft.Id;
+                _inReplyTo = existingDraft.InReplyTo;
+                _references = existingDraft.References;
+                _forwardedHtml = existingDraft.ForwardedHtml;
+                _forwardedPlain = existingDraft.ForwardedPlain;
+            }
+            else
+            {
+                _inReplyTo = inReplyTo;
+                _references = references;
+                _forwardedHtml = forwardedHtml;
+                _forwardedPlain = forwardedPlain;
+            }
 
             _suggestTimer = new System.Windows.Threading.DispatcherTimer();
             _suggestTimer.Interval = TimeSpan.FromMilliseconds(120);
@@ -52,87 +103,372 @@ namespace Pemail.UI
             _batchCountTimer.Interval = TimeSpan.FromMilliseconds(120);
             _batchCountTimer.Tick += BatchCountTimer_Tick;
 
-            CmbFrom.ItemsSource = _store.Accounts;
-            if (defaultAccount != null)
-            {
-                CmbFrom.SelectedItem = defaultAccount;
-            }
-            else if (_store.Accounts.Count > 0)
-            {
-                CmbFrom.SelectedIndex = 0;
-            }
-
-            _suppressSuggest = true;
-            TxtTo.Text = to ?? string.Empty;
-            TxtCc.Text = cc ?? string.Empty;
-            _suppressSuggest = false;
-
-            TxtSubject.Text = subject ?? string.Empty;
-            SetPlainTextBody(body ?? string.Empty);
-            DataObject.AddPastingHandler(TxtBody, TxtBody_Pasting);
-            if (!string.IsNullOrEmpty(subject)) Title = subject;
-
-            RefreshSavedListsCombo(null);
-
-            if (startInBatchMode)
-            {
-                TglBatch.IsChecked = true;
-                ApplyBatchModeUi(true);
-            }
-        }
-
-        private void SetPlainTextBody(string text)
-        {
-            TxtBody.BeginChange();
+            _suppressDirty = true;
             try
             {
-                TxtBody.Document.Blocks.Clear();
-                string normalized = (text ?? string.Empty).Replace("\r\n", "\n").Replace('\r', '\n');
-                if (string.IsNullOrEmpty(normalized))
+                CmbFrom.ItemsSource = _store.Accounts;
+                AccountConfig chosenAccount = defaultAccount;
+                if (existingDraft != null && !string.IsNullOrEmpty(existingDraft.AccountId))
                 {
-                    TxtBody.Document.Blocks.Add(new Paragraph());
+                    AccountConfig byId = _store.Accounts.FirstOrDefault(a => a.Id == existingDraft.AccountId);
+                    if (byId != null) chosenAccount = byId;
+                }
+                if (chosenAccount != null)
+                {
+                    CmbFrom.SelectedItem = chosenAccount;
+                }
+                else if (_store.Accounts.Count > 0)
+                {
+                    CmbFrom.SelectedIndex = 0;
+                }
+
+                DataObject.AddPastingHandler(TxtBodyPlain, TxtBodyPlain_Pasting);
+
+                if (existingDraft != null)
+                {
+                    _suppressSuggest = true;
+                    TxtTo.Text = existingDraft.To ?? string.Empty;
+                    TxtCc.Text = existingDraft.Cc ?? string.Empty;
+                    _suppressSuggest = false;
+
+                    TxtSubject.Text = existingDraft.Subject ?? string.Empty;
+                    TxtBatchTo.Text = existingDraft.BatchTo ?? string.Empty;
+
+                    if (!string.IsNullOrWhiteSpace(existingDraft.BodyRichXaml))
+                    {
+                        LoadRichBodyFromXaml(existingDraft.BodyRichXaml, existingDraft.BodyPlain);
+                    }
+                    else
+                    {
+                        TxtBodyPlain.Text = existingDraft.BodyPlain ?? string.Empty;
+                        TxtBodyPlain.CaretIndex = TxtBodyPlain.Text.Length;
+                    }
+
+                    if (existingDraft.Attachments != null && existingDraft.Attachments.Count > 0)
+                    {
+                        foreach (string path in existingDraft.Attachments)
+                        {
+                            if (!string.IsNullOrEmpty(path) && File.Exists(path) && !_attachments.Contains(path))
+                            {
+                                _attachments.Add(path);
+                            }
+                        }
+                        RebuildAttachmentChips();
+                    }
+
+                    RefreshSavedListsCombo(null);
+
+                    if (existingDraft.IsBatchMode)
+                    {
+                        TglBatch.IsChecked = true;
+                        ApplyBatchModeUi(true);
+                    }
+
+                    Title = !string.IsNullOrWhiteSpace(existingDraft.Subject)
+                        ? "Черновик: " + existingDraft.Subject
+                        : "Черновик";
                 }
                 else
                 {
-                    // Если текст начинается с пустых строк (ответ/пересылка), держим верхний абзац ввода отдельно от цитаты —
-                    // при печати WPF пересчитывает только маленький верхний абзац, не трогая всю цитату ниже
-                    int startIdx = 0;
-                    if (normalized.StartsWith("\n\n"))
-                    {
-                        TxtBody.Document.Blocks.Add(new Paragraph());
-                        startIdx = 2;
-                    }
-                    else if (normalized.StartsWith("\n"))
-                    {
-                        TxtBody.Document.Blocks.Add(new Paragraph());
-                        startIdx = 1;
-                    }
+                    _suppressSuggest = true;
+                    TxtTo.Text = to ?? string.Empty;
+                    TxtCc.Text = cc ?? string.Empty;
+                    _suppressSuggest = false;
 
-                    string rest = startIdx > 0 ? normalized.Substring(startIdx) : normalized;
-                    if (!string.IsNullOrEmpty(rest))
+                    TxtSubject.Text = subject ?? string.Empty;
+                    TxtBodyPlain.Text = body ?? string.Empty;
+                    TxtBodyPlain.CaretIndex = 0;
+
+                    if (tempAttachmentFiles != null && tempAttachmentFiles.Count > 0)
                     {
-                        string[] lines = rest.Split('\n');
-                        Paragraph p = new Paragraph();
-                        for (int i = 0; i < lines.Length; i++)
+                        _tempAttachmentFiles.AddRange(tempAttachmentFiles);
+                    }
+                    if (initialAttachments != null && initialAttachments.Count > 0)
+                    {
+                        foreach (string path in initialAttachments)
                         {
-                            if (i > 0) p.Inlines.Add(new LineBreak());
-                            if (!string.IsNullOrEmpty(lines[i]))
+                            if (!string.IsNullOrEmpty(path) && File.Exists(path) && !_attachments.Contains(path))
                             {
-                                p.Inlines.Add(new Run(lines[i]));
+                                _attachments.Add(path);
                             }
                         }
-                        TxtBody.Document.Blocks.Add(p);
+                        RebuildAttachmentChips();
                     }
+
+                    if (!string.IsNullOrEmpty(subject)) Title = subject;
+
+                    RefreshSavedListsCombo(null);
+
+                    if (startInBatchMode)
+                    {
+                        TglBatch.IsChecked = true;
+                        ApplyBatchModeUi(true);
+                    }
+                }
+
+                if (!string.IsNullOrEmpty(_forwardedHtml))
+                {
+                    PanelForwardPreview.Visibility = Visibility.Visible;
+                    TxtForwardPreview.Text = "Пересылаемое письмо прикреплено с сохранением оригинального оформления (таблицы, шрифты, цвета). Введите свой комментарий выше или нажмите «Отправить».";
                 }
             }
             finally
             {
-                TxtBody.EndChange();
+                _suppressDirty = false;
+                _isDirty = false;
             }
-            TxtBody.CaretPosition = TxtBody.Document.ContentStart;
         }
 
-        private void TxtBody_PreviewKeyDown(object sender, KeyEventArgs e)
+        private void MarkDirty()
+        {
+            if (!_suppressDirty) _isDirty = true;
+        }
+
+        private void Field_TextChanged(object sender, TextChangedEventArgs e)
+        {
+            MarkDirty();
+        }
+
+        private void LoadRichBodyFromXaml(string xaml, string fallbackPlain)
+        {
+            FastRichTextBox rtb = EnsureRichBody();
+            try
+            {
+                byte[] bytes = Encoding.UTF8.GetBytes(xaml);
+                using (MemoryStream ms = new MemoryStream(bytes))
+                {
+                    TextRange range = new TextRange(rtb.Document.ContentStart, rtb.Document.ContentEnd);
+                    range.Load(ms, DataFormats.Xaml);
+                }
+                RebindTableThemeBrushes(rtb.Document);
+            }
+            catch
+            {
+                PopulateRichTextWithCaret(fallbackPlain ?? string.Empty, 0);
+            }
+        }
+
+        private static void RebindTableThemeBrushes(FlowDocument doc)
+        {
+            if (doc == null) return;
+            foreach (Block block in doc.Blocks)
+            {
+                Table tbl = block as Table;
+                if (tbl == null) continue;
+                tbl.SetResourceReference(Table.BorderBrushProperty, "BorderInput");
+                foreach (TableRowGroup grp in tbl.RowGroups)
+                {
+                    foreach (TableRow row in grp.Rows)
+                    {
+                        foreach (TableCell cell in row.Cells)
+                        {
+                            cell.SetResourceReference(TableCell.BorderBrushProperty, "BorderInput");
+                        }
+                    }
+                }
+            }
+        }
+
+        private bool HasDraftContent()
+        {
+            if (!string.IsNullOrWhiteSpace(TxtTo.Text)) return true;
+            if (!string.IsNullOrWhiteSpace(TxtCc.Text)) return true;
+            if (!string.IsNullOrWhiteSpace(TxtBatchTo.Text)) return true;
+            if (!string.IsNullOrWhiteSpace(TxtSubject.Text)) return true;
+            if (!string.IsNullOrWhiteSpace(_forwardedHtml)) return true;
+            if (_attachments.Count > 0) return true;
+            if (_richBody != null)
+            {
+                string plain, innerHtml;
+                bool hasRich;
+                ExportDocumentParts(_richBody.Document, out plain, out innerHtml, out hasRich);
+                if (!string.IsNullOrWhiteSpace(plain) || hasRich) return true;
+            }
+            else if (!string.IsNullOrWhiteSpace(TxtBodyPlain.Text))
+            {
+                return true;
+            }
+            return false;
+        }
+
+        private void BtnSaveDraft_Click(object sender, RoutedEventArgs e)
+        {
+            if (_isBatchSending || _isSending) return;
+            SaveCurrentDraft(true);
+        }
+
+        private void SaveCurrentDraft(bool showStatus)
+        {
+            string userPlain;
+            string fullPlain;
+            string htmlBody;
+            ExportBodyDetailed(out userPlain, out fullPlain, out htmlBody);
+
+            string richXaml = null;
+            if (_richBody != null)
+            {
+                try
+                {
+                    using (MemoryStream ms = new MemoryStream())
+                    {
+                        TextRange range = new TextRange(_richBody.Document.ContentStart, _richBody.Document.ContentEnd);
+                        range.Save(ms, DataFormats.Xaml);
+                        richXaml = Encoding.UTF8.GetString(ms.ToArray());
+                    }
+                }
+                catch { richXaml = null; }
+            }
+
+            AccountConfig acc = CmbFrom.SelectedItem as AccountConfig;
+            DraftEntry draft = new DraftEntry
+            {
+                Id = _draftId,
+                AccountId = acc != null ? acc.Id : null,
+                To = TxtTo.Text ?? string.Empty,
+                Cc = TxtCc.Text ?? string.Empty,
+                Subject = TxtSubject.Text ?? string.Empty,
+                BodyPlain = _richBody != null ? userPlain : (TxtBodyPlain.Text ?? string.Empty),
+                BodyRichXaml = richXaml,
+                BodyHtmlPreview = htmlBody,
+                ForwardedHtml = _forwardedHtml,
+                ForwardedPlain = _forwardedPlain,
+                InReplyTo = _inReplyTo,
+                References = _references,
+                IsBatchMode = TglBatch.IsChecked == true,
+                BatchTo = TxtBatchTo.Text ?? string.Empty,
+                Attachments = new List<string>(_attachments)
+            };
+
+            DraftEntry saved = _store.UpsertDraft(draft);
+            if (saved != null)
+            {
+                _draftId = saved.Id;
+                if (saved.Attachments != null)
+                {
+                    _attachments.Clear();
+                    _attachments.AddRange(saved.Attachments);
+                    RebuildAttachmentChips();
+                }
+                _isDirty = false;
+                DraftChanged = true;
+
+                if (!string.IsNullOrWhiteSpace(saved.Subject))
+                {
+                    Title = "Черновик: " + saved.Subject;
+                }
+                if (showStatus)
+                {
+                    SetStatus("Черновик сохранён в «Черновики» (" + DateTime.Now.ToString("HH:mm:ss") + ")");
+                }
+            }
+        }
+
+        private FastRichTextBox EnsureRichBody()
+        {
+            if (_richBody != null) return _richBody;
+
+            string existingText = TxtBodyPlain.Text ?? string.Empty;
+            int caretIndex = TxtBodyPlain.CaretIndex;
+            int selLen = TxtBodyPlain.SelectionLength;
+            if (selLen > 0 && caretIndex >= 0 && caretIndex + selLen <= existingText.Length)
+            {
+                existingText = existingText.Remove(caretIndex, selLen);
+            }
+
+            FastRichTextBox rtb = new FastRichTextBox();
+            rtb.AcceptsReturn = true;
+            rtb.AcceptsTab = true;
+            rtb.VerticalScrollBarVisibility = ScrollBarVisibility.Auto;
+            rtb.BorderThickness = new Thickness(0);
+            rtb.Padding = new Thickness(10);
+            rtb.FontFamily = new FontFamily("Segoe UI");
+            rtb.FontSize = 13;
+            rtb.Background = Brushes.Transparent;
+            rtb.SetResourceReference(Control.ForegroundProperty, "TextPrimary");
+            rtb.SetResourceReference(TextBoxBase.CaretBrushProperty, "TextPrimary");
+            rtb.UndoLimit = 64;
+            SpellCheck.SetIsEnabled(rtb, false);
+            TextOptions.SetTextFormattingMode(rtb, TextFormattingMode.Display);
+
+            FlowDocument doc = new FlowDocument();
+            doc.PagePadding = new Thickness(0);
+            doc.FontFamily = new FontFamily("Segoe UI");
+            doc.FontSize = 13;
+            doc.LineHeight = 19;
+            Style pStyle = new Style(typeof(Paragraph));
+            pStyle.Setters.Add(new Setter(Block.MarginProperty, new Thickness(0, 0, 0, 4)));
+            doc.Resources.Add(typeof(Paragraph), pStyle);
+            rtb.Document = doc;
+
+            rtb.PreviewKeyDown += RichBody_PreviewKeyDown;
+            rtb.TextChanged += Field_TextChanged;
+            DataObject.AddPastingHandler(rtb, RichBody_Pasting);
+
+            _richBody = rtb;
+            BodyHost.Child = _richBody;
+
+            PopulateRichTextWithCaret(existingText, caretIndex);
+            return _richBody;
+        }
+
+        private void PopulateRichTextWithCaret(string text, int caretIndex)
+        {
+            if (_richBody == null) return;
+            string normalized = (text ?? string.Empty).Replace("\r\n", "\n").Replace('\r', '\n');
+            // Пересчитываем caretIndex из исходной строки (с учётом возможных \r\n) в нормализованную
+            int normCaret = 0;
+            string raw = text ?? string.Empty;
+            int limit = Math.Min(Math.Max(0, caretIndex), raw.Length);
+            for (int i = 0; i < limit; i++)
+            {
+                if (raw[i] == '\r' && i + 1 < raw.Length && raw[i + 1] == '\n') continue;
+                normCaret++;
+            }
+
+            _richBody.BeginChange();
+            TextPointer targetPointer = null;
+            try
+            {
+                _richBody.Document.Blocks.Clear();
+                string[] lines = normalized.Split('\n');
+                int pos = 0;
+                for (int i = 0; i < lines.Length; i++)
+                {
+                    string line = lines[i];
+                    Paragraph p = new Paragraph();
+                    Run r = null;
+                    if (!string.IsNullOrEmpty(line))
+                    {
+                        r = new Run(line);
+                        p.Inlines.Add(r);
+                    }
+                    _richBody.Document.Blocks.Add(p);
+
+                    int lineEnd = pos + line.Length;
+                    if (targetPointer == null && normCaret >= pos && normCaret <= lineEnd)
+                    {
+                        int offsetInLine = normCaret - pos;
+                        if (r != null)
+                        {
+                            targetPointer = r.ContentStart.GetPositionAtOffset(offsetInLine);
+                        }
+                        else
+                        {
+                            targetPointer = p.ContentStart;
+                        }
+                    }
+                    pos = lineEnd + 1;
+                }
+            }
+            finally
+            {
+                _richBody.EndChange();
+            }
+
+            _richBody.CaretPosition = targetPointer ?? _richBody.Document.ContentEnd;
+        }
+
+        private void TxtBodyPlain_PreviewKeyDown(object sender, KeyEventArgs e)
         {
             if (e.Key == Key.V &&
                 (Keyboard.Modifiers & ModifierKeys.Control) == ModifierKeys.Control &&
@@ -140,23 +476,68 @@ namespace Pemail.UI
             {
                 if (Clipboard.ContainsText())
                 {
+                    string plain = Clipboard.GetText() ?? string.Empty;
+                    int idx = TxtBodyPlain.CaretIndex;
+                    TxtBodyPlain.SelectedText = plain;
+                    TxtBodyPlain.CaretIndex = idx + plain.Length;
+                    TxtBodyPlain.SelectionLength = 0;
+                    e.Handled = true;
+                }
+            }
+        }
+
+        private void TxtBodyPlain_Pasting(object sender, DataObjectPastingEventArgs e)
+        {
+            string rawText = null;
+            if (e.DataObject.GetDataPresent(DataFormats.UnicodeText))
+            {
+                rawText = e.DataObject.GetData(DataFormats.UnicodeText) as string;
+            }
+            else if (e.DataObject.GetDataPresent(DataFormats.Text))
+            {
+                rawText = e.DataObject.GetData(DataFormats.Text) as string;
+            }
+
+            if (string.IsNullOrEmpty(rawText)) return;
+
+            int colCount;
+            List<List<string>> rows = ParseExcelTsv(rawText, out colCount);
+            if (rows != null && rows.Count >= 1 && colCount >= 2)
+            {
+                e.CancelCommand();
+                EnsureRichBody();
+                InsertTableAtCaret(rows, colCount);
+                SetStatus(string.Format("Вставлена таблица {0}×{1}", rows.Count, colCount));
+                return;
+            }
+        }
+
+        private void RichBody_PreviewKeyDown(object sender, KeyEventArgs e)
+        {
+            if (_richBody == null) return;
+            if (e.Key == Key.V &&
+                (Keyboard.Modifiers & ModifierKeys.Control) == ModifierKeys.Control &&
+                (Keyboard.Modifiers & ModifierKeys.Shift) == ModifierKeys.Shift)
+            {
+                if (Clipboard.ContainsText())
+                {
                     string plain = Clipboard.GetText();
-                    TxtBody.BeginChange();
+                    _richBody.BeginChange();
                     try
                     {
-                        TxtBody.Selection.Text = plain ?? string.Empty;
-                        TxtBody.CaretPosition = TxtBody.Selection.End;
+                        _richBody.Selection.Text = plain ?? string.Empty;
+                        _richBody.CaretPosition = _richBody.Selection.End;
                     }
                     finally
                     {
-                        TxtBody.EndChange();
+                        _richBody.EndChange();
                     }
                     e.Handled = true;
                 }
             }
         }
 
-        private void TxtBody_Pasting(object sender, DataObjectPastingEventArgs e)
+        private void RichBody_Pasting(object sender, DataObjectPastingEventArgs e)
         {
             string rawText = null;
             if (e.DataObject.GetDataPresent(DataFormats.UnicodeText))
@@ -353,16 +734,17 @@ namespace Pemail.UI
             }
             table.RowGroups.Add(group);
 
-            TxtBody.BeginChange();
+            FastRichTextBox rtb = EnsureRichBody();
+            rtb.BeginChange();
             try
             {
-                if (!TxtBody.Selection.IsEmpty)
+                if (!rtb.Selection.IsEmpty)
                 {
-                    TxtBody.Selection.Text = string.Empty;
+                    rtb.Selection.Text = string.Empty;
                 }
 
-                BlockCollection blocks = TxtBody.Document.Blocks;
-                Block topBlock = FindTopLevelBlock(TxtBody.CaretPosition);
+                BlockCollection blocks = rtb.Document.Blocks;
+                Block topBlock = FindTopLevelBlock(rtb.CaretPosition);
                 Paragraph afterPara = null;
 
                 Paragraph curPara = topBlock as Paragraph;
@@ -376,8 +758,8 @@ namespace Pemail.UI
                     }
                     else
                     {
-                        bool atStart = TxtBody.CaretPosition.CompareTo(curPara.ContentStart) <= 0;
-                        bool atEnd = TxtBody.CaretPosition.CompareTo(curPara.ContentEnd) >= 0;
+                        bool atStart = rtb.CaretPosition.CompareTo(curPara.ContentStart) <= 0;
+                        bool atEnd = rtb.CaretPosition.CompareTo(curPara.ContentEnd) >= 0;
                         if (atStart)
                         {
                             blocks.InsertBefore(curPara, table);
@@ -395,7 +777,7 @@ namespace Pemail.UI
                         }
                         else
                         {
-                            TextPointer newStart = TxtBody.CaretPosition.InsertParagraphBreak();
+                            TextPointer newStart = rtb.CaretPosition.InsertParagraphBreak();
                             Paragraph splitRight = FindTopLevelBlock(newStart) as Paragraph;
                             if (splitRight != null)
                             {
@@ -430,22 +812,23 @@ namespace Pemail.UI
 
                 if (afterPara != null)
                 {
-                    TxtBody.CaretPosition = afterPara.ContentStart;
+                    rtb.CaretPosition = afterPara.ContentStart;
                 }
             }
             finally
             {
-                TxtBody.EndChange();
+                rtb.EndChange();
             }
-            TxtBody.Focus();
+            MarkDirty();
+            rtb.Focus();
         }
 
         private Block FindTopLevelBlock(TextPointer pointer)
         {
-            if (pointer == null) return null;
+            if (pointer == null || _richBody == null) return null;
             DependencyObject node = pointer.Parent;
             Block lastBlock = null;
-            while (node != null && node != TxtBody.Document)
+            while (node != null && node != _richBody.Document)
             {
                 Block b = node as Block;
                 if (b != null) lastBlock = b;
@@ -454,11 +837,133 @@ namespace Pemail.UI
             return lastBlock;
         }
 
-        private static void ExportDocument(FlowDocument doc, out string plainText, out string htmlBody)
+        private void BtnDetachForwardHtml_Click(object sender, RoutedEventArgs e)
+        {
+            if (string.IsNullOrEmpty(_forwardedHtml)) return;
+            string plainAppend = _forwardedPlain ?? string.Empty;
+            _forwardedHtml = null;
+            _forwardedPlain = null;
+            PanelForwardPreview.Visibility = Visibility.Collapsed;
+            MarkDirty();
+
+            if (!string.IsNullOrEmpty(plainAppend))
+            {
+                if (_richBody != null)
+                {
+                    _richBody.BeginChange();
+                    try
+                    {
+                        string[] lines = plainAppend.Replace("\r\n", "\n").Replace('\r', '\n').Split('\n');
+                        foreach (string line in lines)
+                        {
+                            Paragraph p = new Paragraph();
+                            if (!string.IsNullOrEmpty(line)) p.Inlines.Add(new Run(line));
+                            _richBody.Document.Blocks.Add(p);
+                        }
+                    }
+                    finally
+                    {
+                        _richBody.EndChange();
+                    }
+                }
+                else
+                {
+                    string cur = TxtBodyPlain.Text ?? string.Empty;
+                    TxtBodyPlain.Text = string.IsNullOrEmpty(cur)
+                        ? plainAppend
+                        : (cur.TrimEnd('\r', '\n') + "\r\n\r\n" + plainAppend.TrimStart('\r', '\n'));
+                }
+            }
+        }
+
+        private void ExportBody(out string plainText, out string htmlBody)
+        {
+            string userPlain;
+            ExportBodyDetailed(out userPlain, out plainText, out htmlBody);
+        }
+
+        private void ExportBodyDetailed(out string userPlain, out string plainText, out string htmlBody)
+        {
+            string userInnerHtml;
+            bool userHasRich = false;
+
+            if (_richBody != null)
+            {
+                ExportDocumentParts(_richBody.Document, out userPlain, out userInnerHtml, out userHasRich);
+            }
+            else
+            {
+                userPlain = (TxtBodyPlain.Text ?? string.Empty).TrimEnd('\r', '\n');
+                userInnerHtml = ConvertPlainTextToHtml(userPlain);
+                userHasRich = false;
+            }
+
+            if (!string.IsNullOrEmpty(_forwardedHtml))
+            {
+                string fwdPlain = _forwardedPlain ?? string.Empty;
+                if (string.IsNullOrWhiteSpace(userPlain))
+                {
+                    plainText = fwdPlain.TrimStart('\r', '\n');
+                }
+                else
+                {
+                    plainText = userPlain + "\r\n\r\n" + fwdPlain.TrimStart('\r', '\n');
+                }
+
+                StringBuilder fullHtml = new StringBuilder();
+                fullHtml.Append("<!DOCTYPE html><html><head><meta charset=\"utf-8\"></head>");
+                fullHtml.Append("<body style=\"margin:0;padding:0;\">");
+                fullHtml.Append("<div style=\"font-family:Segoe UI,Arial,sans-serif;font-size:13px;line-height:1.45;\">");
+                if (!string.IsNullOrWhiteSpace(userPlain) || userHasRich)
+                {
+                    fullHtml.Append(userInnerHtml);
+                    fullHtml.Append("<br>");
+                }
+                fullHtml.Append(_forwardedHtml);
+                fullHtml.Append("</div></body></html>");
+                htmlBody = fullHtml.ToString();
+                return;
+            }
+
+            plainText = userPlain;
+            if (userHasRich)
+            {
+                htmlBody = "<!DOCTYPE html><html><head><meta charset=\"utf-8\"></head>" +
+                           "<body style=\"margin:0;padding:0;\">" +
+                           "<div style=\"font-family:Segoe UI,Arial,sans-serif;font-size:13px;line-height:1.45;\">" +
+                           userInnerHtml +
+                           "</div></body></html>";
+            }
+            else
+            {
+                htmlBody = null;
+            }
+        }
+
+        private static string ConvertPlainTextToHtml(string plain)
+        {
+            if (string.IsNullOrEmpty(plain)) return string.Empty;
+            string[] lines = plain.Replace("\r\n", "\n").Replace('\r', '\n').Split('\n');
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < lines.Length; i++)
+            {
+                if (string.IsNullOrEmpty(lines[i]))
+                {
+                    sb.Append("<p style=\"margin:0 0 8px 0;\">&nbsp;</p>");
+                }
+                else
+                {
+                    sb.Append("<p style=\"margin:0 0 8px 0;\">").Append(WebUtility.HtmlEncode(lines[i])).Append("</p>");
+                }
+            }
+            return sb.ToString();
+        }
+
+        private static void ExportDocumentParts(FlowDocument doc, out string plainText, out string innerHtml, out bool hasRich)
         {
             StringBuilder plainSb = new StringBuilder();
             StringBuilder htmlSb = new StringBuilder();
-            bool hasRich = false;
+            hasRich = false;
 
             foreach (Block block in doc.Blocks)
             {
@@ -466,18 +971,7 @@ namespace Pemail.UI
             }
 
             plainText = plainSb.ToString().TrimEnd('\r', '\n');
-            if (hasRich)
-            {
-                htmlBody = "<!DOCTYPE html><html><head><meta charset=\"utf-8\"></head>" +
-                           "<body style=\"margin:0;padding:0;\">" +
-                           "<div style=\"font-family:Segoe UI,Arial,sans-serif;font-size:13px;line-height:1.45;\">" +
-                           htmlSb.ToString() +
-                           "</div></body></html>";
-            }
-            else
-            {
-                htmlBody = null;
-            }
+            innerHtml = htmlSb.ToString();
         }
 
         private static void AppendBlockExport(Block block, StringBuilder plainSb, StringBuilder htmlSb, ref bool hasRich)
@@ -621,6 +1115,15 @@ namespace Pemail.UI
 
         private void Window_PreviewKeyDown(object sender, KeyEventArgs e)
         {
+            if (e.Key == Key.S && (Keyboard.Modifiers & ModifierKeys.Control) == ModifierKeys.Control)
+            {
+                if (BtnSaveDraft.IsEnabled && !_isBatchSending && !_isSending)
+                {
+                    e.Handled = true;
+                    SaveCurrentDraft(true);
+                }
+                return;
+            }
             if (e.Key == Key.Enter && (Keyboard.Modifiers & ModifierKeys.Control) == ModifierKeys.Control)
             {
                 if (BtnSend.IsEnabled)
@@ -649,6 +1152,7 @@ namespace Pemail.UI
 
         private void RecipientBox_TextChanged(object sender, TextChangedEventArgs e)
         {
+            MarkDirty();
             if (_suppressSuggest) return;
             TextBox tb = sender as TextBox;
             _activeRecipientBox = tb;
@@ -785,6 +1289,7 @@ namespace Pemail.UI
                     _attachments.Add(path);
                 }
             }
+            MarkDirty();
             RebuildAttachmentChips();
         }
 
@@ -830,6 +1335,7 @@ namespace Pemail.UI
                 rm.Click += delegate
                 {
                     _attachments.Remove(captured);
+                    MarkDirty();
                     RebuildAttachmentChips();
                 };
                 sp.Children.Add(rm);
@@ -840,6 +1346,7 @@ namespace Pemail.UI
 
         private void TglBatch_Click(object sender, RoutedEventArgs e)
         {
+            MarkDirty();
             ApplyBatchModeUi(TglBatch.IsChecked == true);
         }
 
@@ -908,6 +1415,7 @@ namespace Pemail.UI
 
         private void TxtBatchTo_TextChanged(object sender, TextChangedEventArgs e)
         {
+            MarkDirty();
             TxtBatchHint.Visibility = string.IsNullOrEmpty(TxtBatchTo.Text) ? Visibility.Visible : Visibility.Collapsed;
             _batchCountTimer.Stop();
             _batchCountTimer.Start();
@@ -1197,9 +1705,32 @@ namespace Pemail.UI
             return dlg.ShowDialog() == true ? txt.Text : null;
         }
 
+        private void ResolveExistingSentFolder(AccountConfig acc, out string sentRaw, out string sentDisplay)
+        {
+            // Ищем уже существующую папку отправленных у аккаунта (на Яндексе это обычно "Sent",
+            // чтобы не плодить вторую отдельную папку «Отправленные»)
+            MailIndexEntry existing = _store.Entries.FirstOrDefault(e =>
+                e.AccountId == acc.Id &&
+                (string.Equals(e.FolderRaw, "Sent", StringComparison.OrdinalIgnoreCase) ||
+                 string.Equals(e.FolderDisplay, "Sent", StringComparison.OrdinalIgnoreCase) ||
+                 string.Equals(e.FolderDisplay, "Отправленные", StringComparison.OrdinalIgnoreCase) ||
+                 (e.FolderDisplay != null && e.FolderDisplay.EndsWith("/Sent", StringComparison.OrdinalIgnoreCase)) ||
+                 (e.FolderDisplay != null && e.FolderDisplay.EndsWith("/Отправленные", StringComparison.OrdinalIgnoreCase))));
+            if (existing != null)
+            {
+                sentRaw = existing.FolderRaw;
+                sentDisplay = existing.FolderDisplay;
+                return;
+            }
+
+            sentRaw = "Sent";
+            sentDisplay = "Sent";
+        }
+
         private void SetBatchUiBusy(bool busy)
         {
             BtnSend.IsEnabled = !busy;
+            BtnSaveDraft.IsEnabled = !busy;
             TglBatch.IsEnabled = !busy;
             CmbFrom.IsEnabled = !busy;
             TxtBatchTo.IsEnabled = !busy;
@@ -1208,7 +1739,9 @@ namespace Pemail.UI
             BtnDeleteList.IsEnabled = !busy && CmbSavedLists.SelectedItem != null;
             CmbBatchDelay.IsEnabled = !busy;
             TxtSubject.IsEnabled = !busy;
-            TxtBody.IsEnabled = !busy;
+            TxtBodyPlain.IsEnabled = !busy;
+            if (_richBody != null) _richBody.IsEnabled = !busy;
+            BtnDetachForwardHtml.IsEnabled = !busy;
             ChkSaveOnServer.IsEnabled = !busy;
             BtnCancel.Content = busy ? "Остановить" : "Отмена";
             BtnCancel.IsEnabled = true;
@@ -1257,7 +1790,9 @@ namespace Pemail.UI
                 return;
             }
 
+            _isSending = true;
             BtnSend.IsEnabled = false;
+            BtnSaveDraft.IsEnabled = false;
             SetStatus("Отправка письма...", true, true);
             bool saveServer = ChkSaveOnServer.IsChecked == true;
             string to = TxtTo.Text.Trim().TrimEnd(',', ';').Trim();
@@ -1265,8 +1800,9 @@ namespace Pemail.UI
             string subj = TxtSubject.Text.Trim();
             string body;
             string htmlBody;
-            ExportDocument(TxtBody.Document, out body, out htmlBody);
+            ExportBody(out body, out htmlBody);
             List<string> files = new List<string>(_attachments);
+            string imapWarning = null;
 
             try
             {
@@ -1278,8 +1814,9 @@ namespace Pemail.UI
                     // Сохраняем адреса получателей в contacts.json для будущих автоподсказок
                     _store.RecordSentContacts(to, cc);
 
-                    string sentRaw = "Sent";
-                    string sentDisplay = "Отправленные";
+                    string sentRaw;
+                    string sentDisplay;
+                    ResolveExistingSentFolder(acc, out sentRaw, out sentDisplay);
                     bool appended = false;
 
                     if (saveServer)
@@ -1288,7 +1825,7 @@ namespace Pemail.UI
                         {
                             using (ImapClient imap = new ImapClient())
                             {
-                                imap.ConnectAndLogin(acc.ImapHost, acc.ImapPort, acc.Email, acc.GetPassword());
+                                imap.Connect(acc);
                                 List<MailFolderInfo> folders = imap.ListFolders();
                                 MailFolderInfo sent = folders.FirstOrDefault(f => f.IsSent && f.IsSelectable);
                                 if (sent != null)
@@ -1301,15 +1838,30 @@ namespace Pemail.UI
                                     }
                                     appended = true;
                                 }
+                                else
+                                {
+                                    imapWarning = "Письмо отправлено по SMTP, но папка «Отправленные» не найдена на сервере — копия сохранена только локально.";
+                                }
                             }
                         }
-                        catch { }
+                        catch (Exception imapEx)
+                        {
+                            imapWarning = "Письмо отправлено по SMTP, но не удалось положить копию на сервер (IMAP): " + imapEx.Message;
+                        }
                     }
 
                     _store.SaveMessage(acc.Id, sentRaw, sentDisplay, 0, 0, rawMime, true, appended, !appended);
                     _store.SaveIndex();
                 });
 
+                if (!string.IsNullOrEmpty(_draftId))
+                {
+                    _store.DeleteDraft(_draftId);
+                    _draftId = null;
+                    DraftChanged = true;
+                }
+                _isDirty = false;
+                LastWarning = imapWarning;
                 SentSuccessfully = true;
                 SentCount = 1;
                 Close();
@@ -1321,7 +1873,9 @@ namespace Pemail.UI
             }
             finally
             {
+                _isSending = false;
                 BtnSend.IsEnabled = true;
+                BtnSaveDraft.IsEnabled = true;
             }
         }
 
@@ -1368,7 +1922,7 @@ namespace Pemail.UI
             bool saveServer = ChkSaveOnServer.IsChecked == true;
             string body;
             string htmlBody;
-            ExportDocument(TxtBody.Document, out body, out htmlBody);
+            ExportBody(out body, out htmlBody);
             List<string> files = new List<string>(_attachments);
 
             _isBatchSending = true;
@@ -1386,8 +1940,9 @@ namespace Pemail.UI
                 await Task.Run(() =>
                 {
                     Random rng = new Random();
-                    string sentRaw = "Sent";
-                    string sentDisplay = "Отправленные";
+                    string sentRaw;
+                    string sentDisplay;
+                    ResolveExistingSentFolder(acc, out sentRaw, out sentDisplay);
                     bool hasServerSentFolder = false;
                     ImapClient imap = null;
 
@@ -1398,7 +1953,7 @@ namespace Pemail.UI
                             try
                             {
                                 imap = new ImapClient();
-                                imap.ConnectAndLogin(acc.ImapHost, acc.ImapPort, acc.Email, acc.GetPassword());
+                                imap.Connect(acc);
                                 List<MailFolderInfo> folders = imap.ListFolders();
                                 MailFolderInfo sentFolder = folders.FirstOrDefault(f => f.IsSent && f.IsSelectable);
                                 if (sentFolder != null)
@@ -1499,7 +2054,7 @@ namespace Pemail.UI
                                                 if (imap == null)
                                                 {
                                                     imap = new ImapClient();
-                                                    imap.ConnectAndLogin(acc.ImapHost, acc.ImapPort, acc.Email, acc.GetPassword());
+                                                    imap.Connect(acc);
                                                 }
                                                 imap.AppendMessage(sentRaw, rawMime);
                                                 onServer = true;
@@ -1576,6 +2131,13 @@ namespace Pemail.UI
 
             if (failedDetails.Count == 0 && skippedByCancel.Count == 0)
             {
+                if (!string.IsNullOrEmpty(_draftId))
+                {
+                    _store.DeleteDraft(_draftId);
+                    _draftId = null;
+                    DraftChanged = true;
+                }
+                _isDirty = false;
                 SetStatus(string.Format("Готово: отправлено {0}", sentNow));
                 MessageBox.Show(string.Format("Рассылка завершена! Успешно отправлено писем: {0}.", sentNow),
                     "Рассылка", MessageBoxButton.OK, MessageBoxImage.Information);
@@ -1618,9 +2180,49 @@ namespace Pemail.UI
                 BtnCancel.IsEnabled = false;
                 return;
             }
+            if (_isSending)
+            {
+                e.Cancel = true;
+                return;
+            }
+            if (!SentSuccessfully && _isDirty && HasDraftContent())
+            {
+                MessageBoxResult res = MessageBox.Show(
+                    this,
+                    "Сохранить письмо в «Черновики» перед закрытием?",
+                    "Черновик",
+                    MessageBoxButton.YesNoCancel,
+                    MessageBoxImage.Question);
+                if (res == MessageBoxResult.Cancel)
+                {
+                    e.Cancel = true;
+                    return;
+                }
+                if (res == MessageBoxResult.Yes)
+                {
+                    SaveCurrentDraft(false);
+                }
+            }
             _suggestTimer.Stop();
             _batchCountTimer.Stop();
+            CleanupTempAttachments();
             base.OnClosing(e);
+        }
+
+        private void CleanupTempAttachments()
+        {
+            foreach (string path in _tempAttachmentFiles)
+            {
+                try
+                {
+                    if (!string.IsNullOrEmpty(path) && File.Exists(path))
+                    {
+                        File.Delete(path);
+                    }
+                }
+                catch { }
+            }
+            _tempAttachmentFiles.Clear();
         }
 
         private void BtnCancel_Click(object sender, RoutedEventArgs e)

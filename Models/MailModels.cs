@@ -201,6 +201,12 @@ namespace Pemail.Models
         [ScriptIgnore]
         internal object SearchCache { get; set; }
 
+        [ScriptIgnore]
+        public bool IsDraft { get; set; }
+
+        [ScriptIgnore]
+        public string DraftId { get; set; }
+
         public MailIndexEntry()
         {
             Attachments = new List<AttachmentBadge>();
@@ -219,6 +225,10 @@ namespace Pemail.Models
         {
             get
             {
+                if (IsDraft)
+                {
+                    return string.IsNullOrWhiteSpace(From) ? "(без получателя)" : From.Trim();
+                }
                 if (string.IsNullOrWhiteSpace(From)) return "(без отправителя)";
                 int idx = From.IndexOf('<');
                 if (idx > 1) return From.Substring(0, idx).Trim(' ', '"', '\'');
@@ -249,6 +259,7 @@ namespace Pemail.Models
         {
             get
             {
+                if (IsDraft) return "Черновик";
                 if (!OnServer) return "Архив";
                 if (IsArchived) return "Сервер+Архив";
                 return "Сервер";
@@ -260,6 +271,7 @@ namespace Pemail.Models
         {
             get
             {
+                if (IsDraft) return "#FEF3C7";
                 if (!OnServer) return "#DCFCE7";
                 if (IsArchived) return "#DBEAFE";
                 return "#F3F4F6";
@@ -271,6 +283,7 @@ namespace Pemail.Models
         {
             get
             {
+                if (IsDraft) return "#B45309";
                 if (!OnServer) return "#15803D";
                 if (IsArchived) return "#1D4ED8";
                 return "#6B7280";
@@ -325,6 +338,32 @@ namespace Pemail.Models
                 int cnt = Recipients != null ? Recipients.Count : 0;
                 return string.Format("{0} ({1})", string.IsNullOrWhiteSpace(Name) ? "(без названия)" : Name, cnt);
             }
+        }
+    }
+
+    public class DraftEntry
+    {
+        public string Id { get; set; }
+        public string AccountId { get; set; }
+        public string To { get; set; }
+        public string Cc { get; set; }
+        public string Subject { get; set; }
+        public string BodyPlain { get; set; }
+        public string BodyRichXaml { get; set; }
+        public string BodyHtmlPreview { get; set; }
+        public string ForwardedHtml { get; set; }
+        public string ForwardedPlain { get; set; }
+        public string InReplyTo { get; set; }
+        public string References { get; set; }
+        public bool IsBatchMode { get; set; }
+        public string BatchTo { get; set; }
+        public List<string> Attachments { get; set; }
+        public DateTime UpdatedUtc { get; set; }
+
+        public DraftEntry()
+        {
+            Attachments = new List<string>();
+            UpdatedUtc = DateTime.UtcNow;
         }
     }
 

@@ -45,10 +45,26 @@
                         <TextBlock Text="Email (логин)" FontSize="11" Foreground="#6B7280"/>
                         <TextBox x:Name="TxtEmail" Margin="0,2,0,8" Height="25" VerticalContentAlignment="Center"/>
 
+                        <CheckBox x:Name="ChkOAuth" Content="Вход через Google (OAuth 2.0) — без пароля приложения" FontSize="12" Margin="0,0,0,6" Click="ChkOAuth_Click"/>
+
                         <TextBlock Text="Пароль приложения (шифруется через Windows DPAPI)" FontSize="11" Foreground="#6B7280"/>
                         <PasswordBox x:Name="PwdBox" Margin="0,2,0,4" Height="25" VerticalContentAlignment="Center"/>
                         <TextBlock x:Name="TxtHint" TextWrapping="Wrap" FontSize="11" Foreground="#4B5563" Margin="0,0,0,10"
                                    Text="Для Gmail и Яндекса нужен пароль приложения (не основной пароль). Оставьте поле пустым при редактировании, чтобы не менять сохранённый пароль."/>
+
+                        <Border x:Name="PnlOAuth" Visibility="Collapsed" BorderBrush="{DynamicResource BorderSubtle}" BorderThickness="1" CornerRadius="4" Padding="8" Margin="0,0,0,10">
+                            <StackPanel>
+                                <TextBlock Text="OAuth Client ID (тип «Desktop app» из Google Cloud Console)" FontSize="11" Foreground="{DynamicResource TextMuted}"/>
+                                <TextBox x:Name="TxtClientId" Margin="0,2,0,6" Height="25" VerticalContentAlignment="Center"/>
+                                <TextBlock Text="Client Secret" FontSize="11" Foreground="{DynamicResource TextMuted}"/>
+                                <PasswordBox x:Name="PwdClientSecret" Margin="0,2,0,6" Height="25" VerticalContentAlignment="Center"/>
+                                <StackPanel Orientation="Horizontal" Margin="0,0,0,4">
+                                    <Button x:Name="BtnOAuthConnect" Content="Войти через Google" Click="BtnOAuthConnect_Click" Margin="0,0,6,0"/>
+                                    <Button x:Name="BtnOAuthSignOut" Content="Отключить" Click="BtnOAuthSignOut_Click"/>
+                                </StackPanel>
+                                <TextBlock x:Name="TxtOAuthStatus" TextWrapping="Wrap" FontSize="11" Foreground="{DynamicResource TextSecondary}"/>
+                            </StackPanel>
+                        </Border>
 
                         <Grid Margin="0,0,0,8">
                             <Grid.ColumnDefinitions>
