@@ -9,6 +9,7 @@ obj/
 PemailData/
 accounts.json
 index.json
+index.bin
 contacts.json
 lists.json
 drafts.json

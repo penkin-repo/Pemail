@@ -23,7 +23,7 @@
 
 1. **Безопасность данных пользователя:**
    - Пароли приложений и OAuth refresh-токены шифруются через `ProtectedData` (`DataProtectionScope.CurrentUser`) в `Models/AccountConfig.cs`.
-   - Никогда не коммитить `PemailData/`, `bin/`, `obj/`, `*.eml`, `*.eml.gz`, `accounts.json`, `oauth-client.json`, `client_secret_*.json`, `index.json`, `contacts.json`, `lists.json`, `drafts.json`, `DraftFiles/`.
+   - Никогда не коммитить `PemailData/`, `bin/`, `obj/`, `*.eml`, `*.eml.gz`, `accounts.json`, `oauth-client.json`, `client_secret_*.json`, `index.bin`, `index.json`, `contacts.json`, `lists.json`, `drafts.json`, `DraftFiles/`.
    - Перед удалением писем с сервера в режиме архивации (`CleanupWindow`, `BtnArchiveSingle_Click`) **обязательно** проверять `ArchiveStore.VerifyLocalCopy(entry)`.
    - `Net/MailLog.cs` предназначен только для диагностики этапов и ошибок. Не записывать в журнал пароли, OAuth access/refresh-токены, Client Secret, AUTH-команды с учётными данными или содержимое писем.
 
@@ -35,6 +35,8 @@
    - Локальные черновики (`IsDraft = true`, `drafts.json`, `DraftFiles/`) не участвуют в серверной сверке и не должны удаляться синхронизацией.
    - `RebuildFolderTree()` обязан сохранять текущую выбранную папку пользователя и не сбрасывать выделение на «Все письма».
    - Быстрая проверка (`F5`) спрашивает только UID новее локального максимума (`ArchiveStore.GetFolderMaxUid` + `ImapClient.SearchUidsSince`) и не выполняет сверку удалений; полная синхронизация (`Ctrl+Shift+R`) перебирает все UID и сверяет удаления. Фоновая догрузка не должна идти параллельно с ручной синхронизацией.
+   - Индекс писем хранится в `PemailData/index.bin` в двоичном формате с версией (`IndexBinaryVersion`). При изменении набора полей записи нужно увеличивать версию и предусматривать миграцию; старый `index.json` автоматически читается один раз и заменяется бинарным индексом.
+   - `MailIndexEntry.SearchText` хранится в нижнем регистре (см. `SmartSearch.Normalize`) — поиск не должен создавать нормализованные копии тела на каждый запрос. Поиск/фильтрация списка выполняются в фоне (`RefreshMessageList`), чтобы не блокировать ввод.
 
 3. **Сетевые протоколы (`Net/ImapClient.cs`, `Net/SmtpClientEx.cs`, `Net/GoogleOAuth.cs`):**
    - Gmail OAuth использует Authorization Code + PKCE с loopback-redirect и XOAUTH2 для IMAP/SMTP; Client ID / Client Secret загружаются из `PemailData/oauth-client.json`, а не встраиваются в исходники.

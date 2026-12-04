@@ -5,6 +5,7 @@ using System.IO;
 using System.Linq;
 using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
@@ -45,6 +46,8 @@ namespace Pemail.UI
         private readonly Dictionary<ComposeWindow, Border> _composeTabs = new Dictionary<ComposeWindow, Border>();
         private int _lastNewComposeTick;
         private int _lastReplyShortcutTick;
+        private int _listRefreshVersion;
+        private CancellationTokenSource _listQueryCts;
 
         private const int WM_KEYDOWN = 0x0100;
         private const int WM_MOUSEWHEEL = 0x020A;
@@ -101,7 +104,7 @@ namespace Pemail.UI
         {
             InitializeComponent();
             _searchDebounceTimer = new DispatcherTimer();
-            _searchDebounceTimer.Interval = TimeSpan.FromMilliseconds(160);
+            _searchDebounceTimer.Interval = TimeSpan.FromMilliseconds(90);
             _searchDebounceTimer.Tick += SearchDebounceTimer_Tick;
             _zoomPollTimer = new DispatcherTimer();
             _zoomPollTimer.Interval = TimeSpan.FromMilliseconds(120);
@@ -138,6 +141,11 @@ namespace Pemail.UI
             ComponentDispatcher.ThreadPreprocessMessage -= ComponentDispatcher_ThreadPreprocessMessage;
             _zoomPollTimer.Stop();
             _searchDebounceTimer.Stop();
+            if (_listQueryCts != null)
+            {
+                try { _listQueryCts.Cancel(); } catch { }
+                _listQueryCts = null;
+            }
             base.OnClosed(e);
         }
 
@@ -590,30 +598,46 @@ namespace Pemail.UI
         {
             bool onlyAtt = TglAtt.IsChecked == true;
             bool onlyLarge = TglLarge.IsChecked == true;
+            bool isDraftsView = _isDraftsView;
+            string accountId = _selectedAccountId;
+            string folderDisplay = _selectedFolderDisplay;
+            bool onlyLocal = !isDraftsView && (_forceLocalOnly || (TglLocalOnly.IsChecked == true));
+            bool onlyOnServer = !isDraftsView && !_forceLocalOnly && (TglOnServer.IsChecked == true);
+            string search = TxtSearch.Text ?? string.Empty;
 
-            List<MailIndexEntry> items;
-            if (_isDraftsView)
+            int version = ++_listRefreshVersion;
+            CancellationTokenSource cts = new CancellationTokenSource();
+            CancellationTokenSource previous = _listQueryCts;
+            _listQueryCts = cts;
+            if (previous != null)
             {
-                items = _store.QueryDrafts(TxtSearch.Text, onlyAtt, onlyLarge);
+                try { previous.Cancel(); } catch { }
             }
-            else
+            CancellationToken token = cts.Token;
+
+            // Поиск по десяткам тысяч писем выполняется в фоне: ввод в строке
+            // поиска не замирает, а устаревший запрос отменяется при новом вводе.
+            Task.Run(() =>
             {
-                bool onlyLocal = _forceLocalOnly || (TglLocalOnly.IsChecked == true);
-                bool onlyOnServer = !_forceLocalOnly && (TglOnServer.IsChecked == true);
-
-                items = _store.Query(
-                    _selectedAccountId,
-                    _selectedFolderDisplay,
-                    TxtSearch.Text,
-                    onlyAtt,
-                    onlyLocal,
-                    onlyOnServer,
-                    onlyLarge);
-            }
-
-            LstMessages.ItemsSource = items;
-            TxtListCount.Text = items.Count + " шт.";
-            UpdateMultiSelectionUI();
+                if (isDraftsView)
+                {
+                    return _store.QueryDrafts(search, onlyAtt, onlyLarge, token);
+                }
+                return _store.Query(accountId, folderDisplay, search, onlyAtt, onlyLocal, onlyOnServer, onlyLarge, token);
+            }).ContinueWith(t =>
+            {
+                if (t.IsCanceled) return;
+                if (t.IsFaulted)
+                {
+                    MailLog.Error("LIST", "Не удалось отфильтровать список писем.", t.Exception);
+                    return;
+                }
+                if (version != _listRefreshVersion) return;
+                List<MailIndexEntry> items = t.Result;
+                LstMessages.ItemsSource = items;
+                TxtListCount.Text = items.Count + " шт.";
+                UpdateMultiSelectionUI();
+            }, TaskScheduler.FromCurrentSynchronizationContext());
         }
 
         private void UpdateQuotaBar()

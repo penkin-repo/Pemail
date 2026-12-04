@@ -4,9 +4,11 @@ using System.IO;
 using System.IO.Compression;
 using System.Linq;
 using System.Text;
+using System.Threading;
 using System.Web.Script.Serialization;
 using Pemail.Mime;
 using Pemail.Models;
+using Pemail.Net;
 
 namespace Pemail.Storage
 {
@@ -16,6 +18,9 @@ namespace Pemail.Storage
         private readonly string _archiveDir;
         private readonly string _accountsFile;
         private readonly string _indexFile;
+        private readonly string _indexBinFile;
+        private const int IndexBinaryVersion = 1;
+        private static readonly byte[] IndexBinaryMagic = new byte[] { 0x50, 0x4D, 0x49, 0x58 }; // "PMIX"
         private readonly string _contactsFile;
         private readonly string _listsFile;
         private readonly string _draftsFile;
@@ -39,6 +44,7 @@ namespace Pemail.Storage
             _archiveDir = Path.Combine(_rootDir, "Archive");
             _accountsFile = Path.Combine(_rootDir, "accounts.json");
             _indexFile = Path.Combine(_rootDir, "index.json");
+            _indexBinFile = Path.Combine(_rootDir, "index.bin");
             _contactsFile = Path.Combine(_rootDir, "contacts.json");
             _listsFile = Path.Combine(_rootDir, "lists.json");
             _draftsFile = Path.Combine(_rootDir, "drafts.json");
@@ -74,7 +80,22 @@ namespace Pemail.Storage
                     catch { Accounts = new List<AccountConfig>(); }
                 }
 
-                if (File.Exists(_indexFile))
+                bool indexLoaded = false;
+                if (File.Exists(_indexBinFile))
+                {
+                    try
+                    {
+                        Entries = LoadIndexBinary(_indexBinFile);
+                        indexLoaded = true;
+                    }
+                    catch (Exception ex)
+                    {
+                        MailLog.Error("INDEX", "Не удалось прочитать index.bin, пробуем index.json.", ex);
+                        Entries = new List<MailIndexEntry>();
+                    }
+                }
+
+                if (!indexLoaded && File.Exists(_indexFile))
                 {
                     try
                     {
@@ -83,51 +104,56 @@ namespace Pemail.Storage
                         if (loaded != null)
                         {
                             Entries = loaded;
-                            // Миграция записей из предыдущей версии:
-                            // 1) если письма уже нет на сервере, считаем его архивным
-                            // 2) если из-за старого бага у аккаунта с папкой "Sent" появились записи с FolderRaw="Sent" и FolderDisplay="Отправленные", объединяем их в "Sent"
-                            HashSet<string> accountsWithSent = new HashSet<string>();
+                            // Поиск сравнивает нормализованные строки, поэтому тело письма
+                            // приводим к нижнему регистру один раз при миграции, а не на каждый запрос.
                             foreach (MailIndexEntry e in Entries)
                             {
-                                if (!e.OnServer) e.IsArchived = true;
-                                if (string.Equals(e.FolderRaw, "Sent", StringComparison.OrdinalIgnoreCase) &&
-                                    string.Equals(e.FolderDisplay, "Sent", StringComparison.OrdinalIgnoreCase))
-                                {
-                                    accountsWithSent.Add(e.AccountId);
-                                }
+                                e.SearchText = SmartSearch.Normalize(e.SearchText);
                             }
-                            foreach (MailIndexEntry e in Entries)
-                            {
-                                if (accountsWithSent.Contains(e.AccountId) &&
-                                    string.Equals(e.FolderRaw, "Sent", StringComparison.OrdinalIgnoreCase) &&
-                                    string.Equals(e.FolderDisplay, "Отправленные", StringComparison.OrdinalIgnoreCase))
-                                {
-                                    e.FolderDisplay = "Sent";
-                                    indexMigrated = true;
-                                }
-                            }
-
-                            // 3) у Gmail метки «Важное» и «Помеченные» отдаются как папки и дублируют обычные письма:
-                            //    такие записи убираем из индекса вместе с локальными копиями
-                            HashSet<string> gmailAccountIds = new HashSet<string>(
-                                Accounts.Where(a => a.Provider == MailProvider.Gmail).Select(a => a.Id));
-                            if (gmailAccountIds.Count > 0)
-                            {
-                                removedLabelEntries = Entries.Where(e =>
-                                    gmailAccountIds.Contains(e.AccountId) &&
-                                    MailFolderInfo.IsIgnoredGmailLabelName(e.FolderDisplay)).ToList();
-                                if (removedLabelEntries.Count > 0)
-                                {
-                                    foreach (MailIndexEntry e in removedLabelEntries)
-                                    {
-                                        Entries.Remove(e);
-                                    }
-                                    indexMigrated = true;
-                                }
-                            }
+                            indexMigrated = true;
                         }
                     }
                     catch { Entries = new List<MailIndexEntry>(); }
+                }
+
+                // Миграция записей из предыдущей версии:
+                // 1) если письма уже нет на сервере, считаем его архивным
+                // 2) если из-за старого бага у аккаунта с папкой "Sent" появились записи с FolderRaw="Sent" и FolderDisplay="Отправленные", объединяем их в "Sent"
+                HashSet<string> accountsWithSent = new HashSet<string>();
+                foreach (MailIndexEntry e in Entries)
+                {
+                    if (!e.OnServer) e.IsArchived = true;
+                    if (string.Equals(e.FolderRaw, "Sent", StringComparison.OrdinalIgnoreCase) &&
+                        string.Equals(e.FolderDisplay, "Sent", StringComparison.OrdinalIgnoreCase))
+                    {
+                        accountsWithSent.Add(e.AccountId);
+                    }
+                }
+                foreach (MailIndexEntry e in Entries)
+                {
+                    if (accountsWithSent.Contains(e.AccountId) &&
+                        string.Equals(e.FolderRaw, "Sent", StringComparison.OrdinalIgnoreCase) &&
+                        string.Equals(e.FolderDisplay, "Отправленные", StringComparison.OrdinalIgnoreCase))
+                    {
+                        e.FolderDisplay = "Sent";
+                        indexMigrated = true;
+                    }
+                }
+
+                // 3) у Gmail метки «Важное» и «Помеченные» отдаются как папки и дублируют обычные письма:
+                //    такие записи убираем из индекса вместе с локальными копиями
+                HashSet<string> gmailAccountIds = new HashSet<string>(
+                    Accounts.Where(a => a.Provider == MailProvider.Gmail).Select(a => a.Id));
+                if (gmailAccountIds.Count > 0)
+                {
+                    int removedNow = Entries.RemoveAll(e =>
+                    {
+                        if (!gmailAccountIds.Contains(e.AccountId)) return false;
+                        if (!MailFolderInfo.IsIgnoredGmailLabelName(e.FolderDisplay)) return false;
+                        removedLabelEntries.Add(e);
+                        return true;
+                    });
+                    if (removedNow > 0) indexMigrated = true;
                 }
 
                 if (File.Exists(_contactsFile))
@@ -168,6 +194,7 @@ namespace Pemail.Storage
             if (indexMigrated)
             {
                 SaveIndex();
+                MailLog.Info("INDEX", string.Format("Индекс переведён в бинарный формат: {0} писем.", Entries.Count));
             }
             if (removedLabelEntries.Count > 0)
             {
@@ -209,10 +236,147 @@ namespace Pemail.Storage
         {
             lock (_sync)
             {
-                string tmp = _indexFile + ".tmp";
-                File.WriteAllText(tmp, _json.Serialize(Entries), Encoding.UTF8);
-                ReplaceFile(tmp, _indexFile);
+                string tmp = _indexBinFile + ".tmp";
+                SaveIndexBinary(tmp);
+                ReplaceFile(tmp, _indexBinFile);
+                // Старый JSON-индекс больше не нужен: он занимает сотни мегабайт
+                // и читается в разы медленнее.
+                try
+                {
+                    if (File.Exists(_indexFile)) File.Delete(_indexFile);
+                }
+                catch { }
             }
+        }
+
+        private void SaveIndexBinary(string path)
+        {
+            using (FileStream fs = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None, 1 << 20))
+            using (BinaryWriter w = new BinaryWriter(fs))
+            {
+                w.Write(IndexBinaryMagic);
+                w.Write(IndexBinaryVersion);
+                w.Write(Entries.Count);
+                foreach (MailIndexEntry e in Entries)
+                {
+                    WriteIndexString(w, e.Id);
+                    WriteIndexString(w, e.AccountId);
+                    WriteIndexString(w, e.FolderRaw);
+                    WriteIndexString(w, e.FolderDisplay);
+                    w.Write(e.Uid);
+                    w.Write(e.UidValidity);
+                    WriteIndexString(w, e.MessageId);
+                    WriteIndexString(w, e.From);
+                    WriteIndexString(w, e.To);
+                    WriteIndexString(w, e.Subject);
+                    w.Write(e.DateUtc.Ticks);
+                    w.Write(e.SizeBytes);
+                    w.Write(e.IsRead);
+                    w.Write(e.OnServer);
+                    w.Write(e.IsArchived);
+                    WriteIndexString(w, e.RelativePath);
+                    WriteIndexString(w, e.Snippet);
+                    WriteIndexString(w, e.SearchText);
+
+                    int attCount = e.Attachments == null ? 0 : e.Attachments.Count;
+                    w.Write(attCount);
+                    for (int i = 0; i < attCount; i++)
+                    {
+                        AttachmentBadge att = e.Attachments[i];
+                        WriteIndexString(w, att == null ? null : att.FileName);
+                        WriteIndexString(w, att == null ? null : att.ShortName);
+                        WriteIndexString(w, att == null ? null : att.Extension);
+                        w.Write(att == null ? 0L : att.SizeBytes);
+                    }
+                }
+            }
+        }
+
+        private static List<MailIndexEntry> LoadIndexBinary(string path)
+        {
+            using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 1 << 20))
+            using (BinaryReader r = new BinaryReader(fs))
+            {
+                byte[] magic = r.ReadBytes(IndexBinaryMagic.Length);
+                if (magic.Length != IndexBinaryMagic.Length)
+                {
+                    throw new InvalidDataException("Пустой файл индекса.");
+                }
+                for (int i = 0; i < IndexBinaryMagic.Length; i++)
+                {
+                    if (magic[i] != IndexBinaryMagic[i]) throw new InvalidDataException("Неверная сигнатура индекса.");
+                }
+
+                int version = r.ReadInt32();
+                if (version != IndexBinaryVersion)
+                {
+                    throw new InvalidDataException("Неподдерживаемая версия индекса: " + version);
+                }
+
+                int count = r.ReadInt32();
+                if (count < 0 || count > 5000000) throw new InvalidDataException("Некорректное число записей индекса.");
+
+                List<MailIndexEntry> list = new List<MailIndexEntry>(count);
+                for (int i = 0; i < count; i++)
+                {
+                    MailIndexEntry e = new MailIndexEntry();
+                    e.Id = ReadIndexString(r);
+                    e.AccountId = ReadIndexString(r);
+                    e.FolderRaw = ReadIndexString(r);
+                    e.FolderDisplay = ReadIndexString(r);
+                    e.Uid = r.ReadInt64();
+                    e.UidValidity = r.ReadInt64();
+                    e.MessageId = ReadIndexString(r);
+                    e.From = ReadIndexString(r);
+                    e.To = ReadIndexString(r);
+                    e.Subject = ReadIndexString(r);
+                    e.DateUtc = new DateTime(r.ReadInt64(), DateTimeKind.Utc);
+                    e.SizeBytes = r.ReadInt64();
+                    e.IsRead = r.ReadBoolean();
+                    e.OnServer = r.ReadBoolean();
+                    e.IsArchived = r.ReadBoolean();
+                    e.RelativePath = ReadIndexString(r);
+                    e.Snippet = ReadIndexString(r);
+                    e.SearchText = ReadIndexString(r);
+
+                    int attCount = r.ReadInt32();
+                    if (attCount < 0 || attCount > 100000) throw new InvalidDataException("Некорректное число вложений в индексе.");
+                    e.Attachments = new List<AttachmentBadge>(attCount);
+                    for (int a = 0; a < attCount; a++)
+                    {
+                        AttachmentBadge att = new AttachmentBadge();
+                        att.FileName = ReadIndexString(r);
+                        att.ShortName = ReadIndexString(r);
+                        att.Extension = ReadIndexString(r);
+                        att.SizeBytes = r.ReadInt64();
+                        e.Attachments.Add(att);
+                    }
+                    list.Add(e);
+                }
+                return list;
+            }
+        }
+
+        private static void WriteIndexString(BinaryWriter writer, string value)
+        {
+            if (value == null)
+            {
+                writer.Write(-1);
+                return;
+            }
+            byte[] bytes = Encoding.UTF8.GetBytes(value);
+            writer.Write(bytes.Length);
+            writer.Write(bytes);
+        }
+
+        private static string ReadIndexString(BinaryReader reader)
+        {
+            int length = reader.ReadInt32();
+            if (length < 0) return null;
+            if (length == 0) return string.Empty;
+            byte[] bytes = reader.ReadBytes(length);
+            if (bytes.Length != length) throw new EndOfStreamException("Индекс обрывается на строке.");
+            return Encoding.UTF8.GetString(bytes);
         }
 
         public void SaveContacts()
@@ -399,16 +563,27 @@ namespace Pemail.Storage
 
         public List<MailIndexEntry> QueryDrafts(string search, bool onlyWithAttachments, bool onlyLarge)
         {
-            List<MailIndexEntry> list = new List<MailIndexEntry>();
+            return QueryDrafts(search, onlyWithAttachments, onlyLarge, CancellationToken.None);
+        }
+
+        public List<MailIndexEntry> QueryDrafts(string search, bool onlyWithAttachments, bool onlyLarge, CancellationToken token)
+        {
+            // Копируем ссылки под блокировкой, а фильтрацию делаем без неё:
+            // иначе фоновый поиск надолго блокировал бы сохранение писем.
+            List<DraftEntry> drafts;
             lock (_sync)
             {
-                foreach (DraftEntry d in Drafts)
-                {
-                    MailIndexEntry item = DraftToIndexEntry(d);
-                    if (onlyWithAttachments && !item.HasAttachments) continue;
-                    if (onlyLarge && item.SizeBytes < 1024 * 1024) continue;
-                    list.Add(item);
-                }
+                drafts = new List<DraftEntry>(Drafts);
+            }
+
+            List<MailIndexEntry> list = new List<MailIndexEntry>();
+            for (int i = 0; i < drafts.Count; i++)
+            {
+                token.ThrowIfCancellationRequested();
+                MailIndexEntry item = DraftToIndexEntry(drafts[i]);
+                if (onlyWithAttachments && !item.HasAttachments) continue;
+                if (onlyLarge && item.SizeBytes < 1024 * 1024) continue;
+                list.Add(item);
             }
 
             if (!string.IsNullOrWhiteSpace(search))
@@ -418,8 +593,10 @@ namespace Pemail.Storage
                 {
                     List<MailIndexEntry> exactMatches = new List<MailIndexEntry>();
                     List<MailIndexEntry> fuzzyMatches = new List<MailIndexEntry>();
-                    foreach (MailIndexEntry entry in list)
+                    for (int i = 0; i < list.Count; i++)
                     {
+                        if ((i & 0x3F) == 0) token.ThrowIfCancellationRequested();
+                        MailIndexEntry entry = list[i];
                         bool allExact;
                         if (SmartSearch.MatchEntry(entry, tokens, out allExact))
                         {
@@ -505,7 +682,7 @@ namespace Pemail.Storage
             e.SizeBytes = totalSize;
 
             string bodySearch = (d.BodyPlain ?? string.Empty) + "\n" + (d.ForwardedPlain ?? string.Empty);
-            e.SearchText = bodySearch;
+            e.SearchText = SmartSearch.Normalize(bodySearch);
             e.Snippet = bodySearch.Length > 140 ? bodySearch.Substring(0, 140) + "…" : bodySearch;
             return e;
         }
@@ -851,7 +1028,7 @@ namespace Pemail.Storage
             entry.IsArchived = isArchived || !onServer;
             entry.RelativePath = relPath;
             entry.Snippet = snippet;
-            entry.SearchText = searchBody;
+            entry.SearchText = SmartSearch.Normalize(searchBody);
             entry.Attachments = new List<AttachmentBadge>();
 
             foreach (ParsedAttachment att in parsed.Attachments)
@@ -959,62 +1136,79 @@ namespace Pemail.Storage
 
         public List<MailIndexEntry> Query(string accountId, string folderDisplay, string search, bool onlyWithAttachments, bool onlyLocal, bool onlyOnServer, bool onlyLarge)
         {
+            return Query(accountId, folderDisplay, search, onlyWithAttachments, onlyLocal, onlyOnServer, onlyLarge, CancellationToken.None);
+        }
+
+        public List<MailIndexEntry> Query(string accountId, string folderDisplay, string search, bool onlyWithAttachments, bool onlyLocal, bool onlyOnServer, bool onlyLarge, CancellationToken token)
+        {
+            // Снимок ссылок под блокировкой, чтобы фильтрация в фоне не мешала
+            // сохранению и удалению писем и не держала блокировку на всё время поиска.
+            List<MailIndexEntry> snapshot;
             lock (_sync)
             {
-                IEnumerable<MailIndexEntry> q = Entries;
-                if (!string.IsNullOrEmpty(accountId))
+                snapshot = new List<MailIndexEntry>(Entries);
+            }
+
+            List<MailIndexEntry> filtered = new List<MailIndexEntry>();
+            for (int i = 0; i < snapshot.Count; i++)
+            {
+                if ((i & 0x3FF) == 0) token.ThrowIfCancellationRequested();
+                MailIndexEntry e = snapshot[i];
+                if (!string.IsNullOrEmpty(accountId) && e.AccountId != accountId) continue;
+                if (!string.IsNullOrEmpty(folderDisplay) &&
+                    !string.Equals(e.FolderDisplay, folderDisplay, StringComparison.OrdinalIgnoreCase)) continue;
+                if (onlyWithAttachments && !e.HasAttachments) continue;
+                if (onlyLocal && !(e.IsArchived || !e.OnServer)) continue;
+                if (onlyOnServer && !e.OnServer) continue;
+                if (onlyLarge && e.SizeBytes < 1024 * 1024) continue;
+                filtered.Add(e);
+            }
+
+            if (!string.IsNullOrWhiteSpace(search))
+            {
+                List<SearchToken> tokens = SmartSearch.ParseQuery(search);
+                if (tokens.Count > 0)
                 {
-                    q = q.Where(e => e.AccountId == accountId);
-                }
-                if (!string.IsNullOrEmpty(folderDisplay))
-                {
-                    q = q.Where(e => string.Equals(e.FolderDisplay, folderDisplay, StringComparison.OrdinalIgnoreCase));
-                }
-                if (onlyWithAttachments)
-                {
-                    q = q.Where(e => e.HasAttachments);
-                }
-                if (onlyLocal)
-                {
-                    q = q.Where(e => e.IsArchived || !e.OnServer);
-                }
-                if (onlyOnServer)
-                {
-                    q = q.Where(e => e.OnServer);
-                }
-                if (onlyLarge)
-                {
-                    q = q.Where(e => e.SizeBytes >= 1024 * 1024);
-                }
-                if (!string.IsNullOrWhiteSpace(search))
-                {
-                    List<SearchToken> tokens = SmartSearch.ParseQuery(search);
-                    if (tokens.Count > 0)
+                    // Первый проход — только точные совпадения (быстро). Если их достаточно,
+                    // нечёткий проход по телам писем пропускаем: он нужен для редких слов с опечатками.
+                    const int fuzzyThreshold = 200;
+                    List<MailIndexEntry> exactMatches = new List<MailIndexEntry>();
+                    for (int i = 0; i < filtered.Count; i++)
                     {
-                        List<MailIndexEntry> exactMatches = new List<MailIndexEntry>();
-                        List<MailIndexEntry> fuzzyMatches = new List<MailIndexEntry>();
-
-                        foreach (MailIndexEntry entry in q)
-                        {
-                            bool allExact;
-                            if (SmartSearch.MatchEntry(entry, tokens, out allExact))
-                            {
-                                if (allExact) exactMatches.Add(entry);
-                                else fuzzyMatches.Add(entry);
-                            }
-                        }
-
+                        if ((i & 0x3F) == 0) token.ThrowIfCancellationRequested();
+                        if (SmartSearch.MatchEntryExact(filtered[i], tokens)) exactMatches.Add(filtered[i]);
+                    }
+                    if (exactMatches.Count >= fuzzyThreshold)
+                    {
                         exactMatches.Sort(CompareByDateDesc);
-                        if (fuzzyMatches.Count > 0)
-                        {
-                            fuzzyMatches.Sort(CompareByDateDesc);
-                            exactMatches.AddRange(fuzzyMatches);
-                        }
                         return exactMatches;
                     }
+
+                    HashSet<MailIndexEntry> exactSet = new HashSet<MailIndexEntry>(exactMatches);
+                    List<MailIndexEntry> fuzzyMatches = new List<MailIndexEntry>();
+                    for (int i = 0; i < filtered.Count; i++)
+                    {
+                        if ((i & 0x3F) == 0) token.ThrowIfCancellationRequested();
+                        MailIndexEntry entry = filtered[i];
+                        if (exactSet.Contains(entry)) continue;
+                        bool allExact;
+                        if (SmartSearch.MatchEntry(entry, tokens, out allExact) && !allExact)
+                        {
+                            fuzzyMatches.Add(entry);
+                        }
+                    }
+                    exactMatches.Sort(CompareByDateDesc);
+                    if (fuzzyMatches.Count > 0)
+                    {
+                        fuzzyMatches.Sort(CompareByDateDesc);
+                        exactMatches.AddRange(fuzzyMatches);
+                    }
+                    return exactMatches;
                 }
-                return q.OrderByDescending(e => e.DateUtc).ToList();
             }
+
+            filtered.Sort(CompareByDateDesc);
+            return filtered;
         }
 
         private static int CompareByDateDesc(MailIndexEntry a, MailIndexEntry b)

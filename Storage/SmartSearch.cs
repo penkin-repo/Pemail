@@ -12,7 +12,6 @@ namespace Pemail.Storage
         public string AttNorm;
         public string HeaderNorm;
         public string BodyNorm;
-        public string[] Words;
 
         public static SearchEntryCache GetOrBuild(MailIndexEntry entry)
         {
@@ -46,43 +45,12 @@ namespace Pemail.Storage
                  .Append(subjNorm).Append(' ')
                  .Append(cache.AttNorm);
             cache.HeaderNorm = hdrSb.ToString();
-            cache.BodyNorm = SmartSearch.Normalize(entry.SearchText);
-
-            HashSet<string> wordSet = new HashSet<string>(StringComparer.Ordinal);
-            ExtractWordsInto(cache.HeaderNorm, wordSet, 200);
-            ExtractWordsInto(cache.BodyNorm, wordSet, 500);
-
-            string[] words = new string[wordSet.Count];
-            wordSet.CopyTo(words);
-            cache.Words = words;
+            // SearchText хранится уже в нижнем регистре (см. ArchiveStore), поэтому
+            // не копируем тело письма на каждый поисковый запрос.
+            cache.BodyNorm = entry.SearchText ?? string.Empty;
 
             entry.SearchCache = cache;
             return cache;
-        }
-
-        private static void ExtractWordsInto(string text, HashSet<string> target, int maxTotal)
-        {
-            if (string.IsNullOrEmpty(text) || target.Count >= maxTotal) return;
-            int len = text.Length;
-            int start = -1;
-            for (int i = 0; i <= len; i++)
-            {
-                bool isWordChar = i < len && char.IsLetterOrDigit(text[i]);
-                if (isWordChar)
-                {
-                    if (start < 0) start = i;
-                }
-                else if (start >= 0)
-                {
-                    int wLen = i - start;
-                    if (wLen >= 3 && wLen <= 40)
-                    {
-                        target.Add(text.Substring(start, wLen));
-                        if (target.Count >= maxTotal) return;
-                    }
-                    start = -1;
-                }
-            }
         }
     }
 
@@ -229,7 +197,7 @@ namespace Pemail.Storage
             {
                 SearchToken tok = tokens[i];
                 bool exactHit;
-                if (!MatchToken(cache, tok, out exactHit))
+                if (!MatchToken(cache, tok, true, out exactHit))
                 {
                     allExact = false;
                     return false;
@@ -237,6 +205,24 @@ namespace Pemail.Storage
                 if (!exactHit) allExact = false;
             }
 
+            return true;
+        }
+
+        /// <summary>
+        /// Только точное совпадение, без нечёткого прохода. Используется первым
+        /// дешёвым проходом: если он даёт много результатов, нечёткое сравнение
+        /// по телу писем можно пропустить.
+        /// </summary>
+        public static bool MatchEntryExact(MailIndexEntry entry, List<SearchToken> tokens)
+        {
+            if (tokens == null || tokens.Count == 0) return true;
+            SearchEntryCache cache = SearchEntryCache.GetOrBuild(entry);
+            for (int i = 0; i < tokens.Count; i++)
+            {
+                bool exactHit;
+                if (!MatchToken(cache, tokens[i], false, out exactHit)) return false;
+                if (!exactHit) return false;
+            }
             return true;
         }
 
@@ -325,14 +311,14 @@ namespace Pemail.Storage
             return false;
         }
 
-        private static bool MatchToken(SearchEntryCache cache, SearchToken tok, out bool exactHit)
+        private static bool MatchToken(SearchEntryCache cache, SearchToken tok, bool allowFuzzy, out bool exactHit)
         {
             exactHit = true;
 
             if (tok.Scope == SearchFieldScope.From)
             {
                 if (ContainsEither(cache.FromNorm, tok.Term, tok.Swapped)) return true;
-                if (tok.AllowFuzzy)
+                if (allowFuzzy && tok.AllowFuzzy)
                 {
                     int maxDist = tok.Term.Length >= 7 ? 2 : 1;
                     if (FuzzyMatchesTextWords(cache.FromNorm, tok.Term, maxDist) ||
@@ -348,7 +334,7 @@ namespace Pemail.Storage
             if (tok.Scope == SearchFieldScope.To)
             {
                 if (ContainsEither(cache.ToNorm, tok.Term, tok.Swapped)) return true;
-                if (tok.AllowFuzzy)
+                if (allowFuzzy && tok.AllowFuzzy)
                 {
                     int maxDist = tok.Term.Length >= 7 ? 2 : 1;
                     if (FuzzyMatchesTextWords(cache.ToNorm, tok.Term, maxDist) ||
@@ -364,7 +350,7 @@ namespace Pemail.Storage
             if (tok.Scope == SearchFieldScope.Attachment)
             {
                 if (ContainsEither(cache.AttNorm, tok.Term, tok.Swapped)) return true;
-                if (tok.AllowFuzzy)
+                if (allowFuzzy && tok.AllowFuzzy)
                 {
                     int maxDist = tok.Term.Length >= 7 ? 2 : 1;
                     if (FuzzyMatchesTextWords(cache.AttNorm, tok.Term, maxDist) ||
@@ -394,16 +380,21 @@ namespace Pemail.Storage
                 }
             }
 
-            // Если точного совпадения нет — нечёткий проход по уникальным словам письма
-            if (tok.AllowFuzzy && cache.Words != null && cache.Words.Length > 0)
+            // Точного совпадения нет — нечёткий проход прямо по тексту заголовков и тела.
+            // Раньше здесь строился массив уникальных слов на каждое письмо, что давало
+            // заметную задержку при первом поиске на десятках тысяч писем.
+            if (allowFuzzy && tok.AllowFuzzy)
             {
                 int maxDist = tok.Term.Length >= 7 ? 2 : 1;
-                if (FuzzyMatchesWordArray(cache.Words, tok.Term, maxDist))
+                if (FuzzyMatchesTextWords(cache.HeaderNorm, tok.Term, maxDist) ||
+                    FuzzyMatchesTextWords(cache.BodyNorm, tok.Term, maxDist))
                 {
                     exactHit = false;
                     return true;
                 }
-                if (!string.IsNullOrEmpty(tok.Swapped) && FuzzyMatchesWordArray(cache.Words, tok.Swapped, maxDist))
+                if (!string.IsNullOrEmpty(tok.Swapped) &&
+                    (FuzzyMatchesTextWords(cache.HeaderNorm, tok.Swapped, maxDist) ||
+                     FuzzyMatchesTextWords(cache.BodyNorm, tok.Swapped, maxDist)))
                 {
                     exactHit = false;
                     return true;
@@ -430,35 +421,6 @@ namespace Pemail.Storage
             {
                 if (!char.IsLetterOrDigit(text[idx - 1])) return true;
                 idx = text.IndexOf(prefix, idx + 1, StringComparison.Ordinal);
-            }
-            return false;
-        }
-
-        private static bool FuzzyMatchesWordArray(string[] words, string query, int maxDist)
-        {
-            int qLen = query.Length;
-            int minLen = qLen - maxDist;
-            if (minLen < 3) minLen = 3;
-            int maxFullLen = qLen + maxDist;
-            bool allowPrefix = qLen >= 5;
-            int maxPrefixWordLen = qLen + 3;
-
-            for (int i = 0; i < words.Length; i++)
-            {
-                string w = words[i];
-                int wLen = w.Length;
-                if (wLen < minLen) continue;
-
-                if (wLen <= maxFullLen)
-                {
-                    if (maxDist == 1 && !PassesFirstTwoCharsFilter(query, w)) continue;
-                    if (DamerauLevenshteinWithin(query, w, wLen, maxDist)) return true;
-                }
-                else if (allowPrefix && wLen <= maxPrefixWordLen)
-                {
-                    if (!PassesFirstTwoCharsFilter(query, w)) continue;
-                    if (DamerauLevenshteinWithin(query, w, qLen, 1)) return true;
-                }
             }
             return false;
         }
