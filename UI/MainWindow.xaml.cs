@@ -1481,47 +1481,87 @@ namespace Pemail.UI
             SetSyncProgressActive(true);
             TxtStatusBar.Text = "Архивация и удаление с сервера (" + selected.Count + " шт.)...";
 
+            int archivedCount = 0;
+            int failedCount = 0;
+            List<string> folderErrors = new List<string>();
+
             try
             {
                 await Task.Run(() =>
                 {
-                    foreach (var byAcc in selected.GroupBy(x => x.AccountId))
+                    try
                     {
-                        AccountConfig acc = _store.Accounts.FirstOrDefault(a => a.Id == byAcc.Key);
-                        if (acc == null) continue;
-
-                        using (ImapClient imap = new ImapClient())
+                        foreach (var byAcc in selected.GroupBy(x => x.AccountId))
                         {
-                            imap.Connect(acc);
-                            List<MailFolderInfo> folders = imap.ListFolders();
-                            MailFolderInfo trash = folders.FirstOrDefault(f => f.IsTrash && f.IsSelectable);
-                            string trashRaw = trash != null ? trash.RawName : null;
+                            AccountConfig acc = _store.Accounts.FirstOrDefault(a => a.Id == byAcc.Key);
+                            if (acc == null) continue;
 
-                            foreach (var byFolder in byAcc.GroupBy(x => x.FolderRaw))
+                            using (ImapClient imap = new ImapClient())
                             {
-                                List<MailIndexEntry> items = byFolder.ToList();
-                                for (int i = 0; i < items.Count; i += 50)
+                                imap.Connect(acc);
+                                List<MailFolderInfo> folders = imap.ListFolders();
+                                MailFolderInfo trash = folders.FirstOrDefault(f => f.IsTrash && f.IsSelectable);
+                                string trashRaw = trash != null ? trash.RawName : null;
+
+                                foreach (var byFolder in byAcc.GroupBy(x => new { x.FolderRaw, x.UidValidity }))
                                 {
-                                    List<MailIndexEntry> chunk = items.Skip(i).Take(50).ToList();
-                                    List<long> uids = chunk.Select(c => c.Uid).ToList();
-                                    imap.DeleteMessagesFromServer(byFolder.Key, uids, trashRaw);
-                                    foreach (MailIndexEntry c in chunk)
+                                    List<MailIndexEntry> items = byFolder.OrderBy(x => x.SizeBytes).ToList();
+                                    try
                                     {
-                                        c.OnServer = false;
-                                        c.IsArchived = true;
+                                        for (int i = 0; i < items.Count; i += 50)
+                                        {
+                                            List<MailIndexEntry> chunk = items.Skip(i).Take(50).ToList();
+                                            List<long> uids = chunk.Select(c => c.Uid).ToList();
+                                            ImapDeleteResult del = imap.DeleteMessagesFromServer(
+                                                byFolder.Key.FolderRaw, uids, trashRaw, byFolder.Key.UidValidity);
+
+                                            HashSet<long> gone = new HashSet<long>(del.DeletedUids);
+                                            foreach (long uid in del.MissingUids) gone.Add(uid);
+
+                                            foreach (MailIndexEntry c in chunk)
+                                            {
+                                                if (gone.Contains(c.Uid))
+                                                {
+                                                    c.OnServer = false;
+                                                    c.IsArchived = true;
+                                                    archivedCount++;
+                                                }
+                                            }
+                                            failedCount += del.FailedUids.Count;
+                                        }
+                                    }
+                                    catch (Exception ex)
+                                    {
+                                        folderErrors.Add(items[0].FolderDisplay + ": " + ex.Message);
                                     }
                                 }
                             }
                         }
                     }
-                    _store.SaveIndex();
+                    finally
+                    {
+                        _store.SaveIndex();
+                    }
                 });
 
-                TxtStatusBar.Text = "В локальный архив перенесено писем: " + selected.Count + " (с сервера удалены).";
+                string status = "В локальный архив перенесено писем: " + archivedCount + " (с сервера удалены).";
+                if (failedCount > 0) status += " Пропущено: " + failedCount + ".";
+                TxtStatusBar.Text = status;
                 RebuildFolderTree();
                 RefreshMessageList();
                 UpdateQuotaBar();
                 if (_currentEntry != null) OpenMessagePreview(_currentEntry, _allowExternalImages);
+
+                if (failedCount > 0 || folderErrors.Count > 0)
+                {
+                    string details = string.Join("\n", folderErrors.ToArray());
+                    MessageBox.Show(
+                        "Часть писем не удалось удалить с сервера.\nОни остались на сервере и в списке." +
+                        (failedCount > 0 ? "\nНе удалено писем: " + failedCount + "." : string.Empty) +
+                        (details.Length > 0 ? "\n\n" + details : string.Empty) +
+                        "\n\nВыполните полную синхронизацию (Ctrl+Shift+R) и повторите.",
+                        "Архивация", MessageBoxButton.OK, MessageBoxImage.Warning);
+                }
             }
             catch (Exception ex)
             {
@@ -1581,6 +1621,7 @@ namespace Pemail.UI
             BtnMultiDelete.IsEnabled = false;
             SetSyncProgressActive(true);
             TxtStatusBar.Text = "Удаление (" + selected.Count + " шт.)...";
+            List<string> folderErrors = new List<string>();
 
             try
             {
@@ -1589,43 +1630,88 @@ namespace Pemail.UI
                 {
                     await Task.Run(() =>
                     {
-                        foreach (var byAcc in onServer.GroupBy(x => x.AccountId))
+                        try
                         {
-                            AccountConfig acc = _store.Accounts.FirstOrDefault(a => a.Id == byAcc.Key);
-                            if (acc == null) continue;
-
-                            using (ImapClient imap = new ImapClient())
+                            foreach (var byAcc in onServer.GroupBy(x => x.AccountId))
                             {
-                                imap.Connect(acc);
-                                List<MailFolderInfo> folders = imap.ListFolders();
-                                MailFolderInfo trash = folders.FirstOrDefault(f => f.IsTrash && f.IsSelectable);
-                                string trashRaw = trash != null ? trash.RawName : null;
+                                AccountConfig acc = _store.Accounts.FirstOrDefault(a => a.Id == byAcc.Key);
+                                if (acc == null) continue;
 
-                                foreach (var byFolder in byAcc.GroupBy(x => x.FolderRaw))
+                                using (ImapClient imap = new ImapClient())
                                 {
-                                    List<MailIndexEntry> items = byFolder.ToList();
-                                    for (int i = 0; i < items.Count; i += 50)
+                                    imap.Connect(acc);
+                                    List<MailFolderInfo> folders = imap.ListFolders();
+                                    MailFolderInfo trash = folders.FirstOrDefault(f => f.IsTrash && f.IsSelectable);
+                                    string trashRaw = trash != null ? trash.RawName : null;
+
+                                    foreach (var byFolder in byAcc.GroupBy(x => new { x.FolderRaw, x.UidValidity }))
                                     {
-                                        List<MailIndexEntry> chunk = items.Skip(i).Take(50).ToList();
-                                        List<long> uids = chunk.Select(c => c.Uid).ToList();
-                                        imap.DeleteMessagesFromServer(byFolder.Key, uids, trashRaw);
+                                        List<MailIndexEntry> items = byFolder.OrderBy(x => x.SizeBytes).ToList();
+                                        try
+                                        {
+                                            for (int i = 0; i < items.Count; i += 50)
+                                            {
+                                                List<MailIndexEntry> chunk = items.Skip(i).Take(50).ToList();
+                                                List<long> uids = chunk.Select(c => c.Uid).ToList();
+                                                ImapDeleteResult del = imap.DeleteMessagesFromServer(
+                                                    byFolder.Key.FolderRaw, uids, trashRaw, byFolder.Key.UidValidity);
+
+                                                HashSet<long> gone = new HashSet<long>(del.DeletedUids);
+                                                foreach (long uid in del.MissingUids) gone.Add(uid);
+                                                foreach (MailIndexEntry c in chunk)
+                                                {
+                                                    if (gone.Contains(c.Uid)) c.OnServer = false;
+                                                }
+                                            }
+                                        }
+                                        catch (Exception ex)
+                                        {
+                                            folderErrors.Add(items[0].FolderDisplay + ": " + ex.Message);
+                                        }
                                     }
                                 }
                             }
                         }
+                        finally
+                        {
+                            _store.SaveIndex();
+                        }
                     });
                 }
 
+                // Локально удаляем только письма, которые точно исчезли с сервера
+                // (или изначально были только локальными), чтобы не потерять данные.
+                int removedLocal = 0;
+                List<MailIndexEntry> leftOnServer = new List<MailIndexEntry>();
                 foreach (MailIndexEntry entry in selected)
                 {
-                    _store.DeleteLocalEntry(entry);
+                    if (!entry.OnServer || entry.Uid <= 0)
+                    {
+                        _store.DeleteLocalEntry(entry);
+                        removedLocal++;
+                    }
+                    else
+                    {
+                        leftOnServer.Add(entry);
+                    }
                 }
 
                 ClearPreview();
                 RebuildFolderTree();
                 RefreshMessageList();
                 UpdateQuotaBar();
-                TxtStatusBar.Text = "Удалено писем: " + selected.Count + ".";
+                TxtStatusBar.Text = "Удалено писем: " + removedLocal + ".";
+
+                if (leftOnServer.Count > 0 || folderErrors.Count > 0)
+                {
+                    string details = string.Join("\n", folderErrors.ToArray());
+                    MessageBox.Show(
+                        "Не удалось удалить с сервера писем: " + leftOnServer.Count +
+                        ". Они оставлены локально, чтобы не потерять данные." +
+                        (details.Length > 0 ? "\n\n" + details : string.Empty) +
+                        "\n\nВыполните полную синхронизацию (Ctrl+Shift+R) и повторите.",
+                        "Удаление", MessageBoxButton.OK, MessageBoxImage.Warning);
+                }
             }
             catch (Exception ex)
             {
@@ -2110,6 +2196,7 @@ namespace Pemail.UI
                                 imap.Connect(acc);
 
                                 List<MailFolderInfo> folders;
+                                MailFolderInfo trashFolder = null;
                                 if (fastInboxOnly)
                                 {
                                     MailIndexEntry existingInbox = _store.Entries.FirstOrDefault(x =>
@@ -2136,9 +2223,13 @@ namespace Pemail.UI
                                     // У Gmail помимо настоящих папок есть метки, которые сервер отдаёт как папки:
                                     // \All («Вся почта»), «Важное» и «Помеченные». Они содержат те же письма,
                                     // что и INBOX/другие папки, поэтому не скачиваем их, чтобы не было дублей.
+                                    // Корзину не скачиваем: после «Очистки ГБ» письма уже лежат в локальном
+                                    // архиве, а повторная загрузка из Trash только дублировала бы их на диске.
                                     bool gmailLabelFolders = acc.Provider == MailProvider.Gmail;
-                                    folders = imap.ListFolders()
-                                        .Where(f => f.IsSelectable && !f.IsAllMail &&
+                                    List<MailFolderInfo> allFolders = imap.ListFolders();
+                                    trashFolder = allFolders.FirstOrDefault(f => f.IsTrash && f.IsSelectable);
+                                    folders = allFolders
+                                        .Where(f => f.IsSelectable && !f.IsAllMail && !f.IsTrash &&
                                                     !(gmailLabelFolders && (f.IsImportant || f.IsStarred)))
                                         .ToList();
                                 }
@@ -2220,6 +2311,28 @@ namespace Pemail.UI
                                         "{0} / {1}: {2:0.00} с, UID на сервере {3}, скачано {4}, сверено {5}, режим {6}.",
                                         acc.DisplayName, folder.DisplayName, folderSw.Elapsed.TotalSeconds,
                                         uids.Count, downloadedInFolder, rec, incremental ? "инкрементальный" : "полный"));
+                                }
+
+                                // Корзину не скачиваем, но уже имеющиеся локальные записи
+                                // сверяем с сервером: после опустошения Trash локальные
+                                // дубли должны удаляться, чтобы не занимать диск вечно.
+                                if (!fastInboxOnly && trashFolder != null &&
+                                    _store.Entries.Any(x => x.AccountId == acc.Id &&
+                                        string.Equals(x.FolderRaw, trashFolder.RawName, StringComparison.OrdinalIgnoreCase)))
+                                {
+                                    ImapSelectResult trashSel = imap.SelectFolder(trashFolder.RawName, false);
+                                    HashSet<long> trashUids = trashSel.Exists > 0
+                                        ? new HashSet<long>(imap.SearchAllUids())
+                                        : new HashSet<long>();
+                                    int trashRec = _store.ReconcileFolderServerUids(
+                                        acc.Id, trashFolder.RawName, trashSel.UidValidity, trashUids);
+                                    if (trashRec > 0)
+                                    {
+                                        totalReconciled += trashRec;
+                                        _store.SaveIndex();
+                                        MailLog.Info("SYNC", string.Format("{0} / {1}: сверено записей корзины {2}.",
+                                            acc.DisplayName, trashFolder.DisplayName, trashRec));
+                                    }
                                 }
                             }
                         }
@@ -2307,8 +2420,10 @@ namespace Pemail.UI
                         {
                             imap.Connect(acc);
                             bool gmailLabelFolders = acc.Provider == MailProvider.Gmail;
+                            // Корзину не догружаем: письма оттуда уже есть в локальном архиве
+                            // после очистки, а повторное скачивание дублировало бы их.
                             List<MailFolderInfo> folders = imap.ListFolders()
-                                .Where(f => f.IsSelectable && !f.IsAllMail &&
+                                .Where(f => f.IsSelectable && !f.IsAllMail && !f.IsTrash &&
                                             !(gmailLabelFolders && (f.IsImportant || f.IsStarred)))
                                 .ToList();
 

@@ -42,7 +42,8 @@
    - Gmail OAuth использует Authorization Code + PKCE с loopback-redirect и XOAUTH2 для IMAP/SMTP; Client ID / Client Secret загружаются из `PemailData/oauth-client.json`, а не встраиваются в исходники.
    - Скачивание по умолчанию идёт через `BODY.PEEK[]`, чтобы не сбивать статус «непрочитано» на сервере (если не включено `MarkReadOnServer`).
    - Для реального освобождения квоты на Gmail и Яндексе удаление выполняется через `UID COPY` в Корзину (`\Trash`) + `+FLAGS.SILENT (\Deleted)` + `EXPUNGE` (и опционально `EmptyTrash`).
-   - В `ImapClient.ListFolders()` папки-метки Gmail `[Gmail]/All Mail` (`\All`), «Важное» и «Помеченные» (`MailFolderInfo.IsIgnoredGmailLabelName`) исключаются из скачивания в `MainWindow` во избежание дублирования писем.
+   - Перед удалением `ImapClient.DeleteMessagesFromServer` сверяет `UIDVALIDITY` папки с индексом и отсеивает уже отсутствующие на сервере UID: Gmail на `UID COPY` с «мёртвым» UID отвечает `NO System Error (Failure)` и срывает всю пачку. При ошибке COPY пачка рекурсивно дробится до одного письма, а `EmptyTrash` помечает письма порциями. Неудавшиеся UID не помечаются удалёнными и остаются в списке.
+   - В `ImapClient.ListFolders()` папки-метки Gmail `[Gmail]/All Mail` (`\All`), «Важное» и «Помеченные» (`MailFolderInfo.IsIgnoredGmailLabelName`) исключаются из скачивания в `MainWindow` во избежание дублирования писем. Корзина (`MailFolderInfo.IsTrash`) также не скачивается ни при синхронизации, ни в фоновой догрузке: после «Очистки ГБ» письма уже лежат в локальном архиве, и повторная загрузка из Trash дублировала бы их. Уже скачанные записи Корзины при полной синхронизации только сверяются с сервером (без догрузки), чтобы после очистки Trash локальные дубли удалялись.
    - При отправке через Gmail `IMAP APPEND` в `Sent` не делается (Gmail сам сохраняет отправленные письма в `Sent`).
 
 4. **UI и темы (`App.xaml`, `UI/ThemeManager.cs`):**

@@ -126,34 +126,101 @@ namespace Pemail.UI
                         MailFolderInfo trash = folders.FirstOrDefault(f => f.IsTrash && f.IsSelectable);
                         string trashRaw = trash != null ? trash.RawName : null;
 
-                        var byFolder = batch.GroupBy(x => x.FolderRaw);
+                        var byFolder = batch.GroupBy(x => new { x.FolderRaw, x.UidValidity });
                         int removedCount = 0;
+                        int missingCount = 0;
+                        int failedCount = 0;
+                        int failedLogged = 0;
 
                         foreach (var grp in byFolder)
                         {
-                            string rawFolder = grp.Key;
-                            List<MailIndexEntry> items = grp.ToList();
+                            string rawFolder = grp.Key.FolderRaw;
+                            List<MailIndexEntry> items = grp.OrderBy(x => x.SizeBytes).ToList();
                             AppendLog("Папка " + items[0].FolderDisplay + ": удаление " + items.Count + " писем...");
 
-                            // Удаляем порциями по 50 UID, чтобы не превысить лимит длины IMAP-команды
-                            for (int i = 0; i < items.Count; i += 50)
+                            try
                             {
-                                List<MailIndexEntry> chunk = items.Skip(i).Take(50).ToList();
-                                List<long> uids = chunk.Select(c => c.Uid).ToList();
-                                imap.DeleteMessagesFromServer(rawFolder, uids, trashRaw);
-                                foreach (MailIndexEntry c in chunk)
+                                // Крупные письма отправляем отдельными пачками: Gmail
+                                // может отклонить COPY слишком тяжёлой пачки.
+                                const int MaxBatchCount = 50;
+                                const long MaxBatchBytes = 50L * 1024 * 1024;
+                                int index = 0;
+                                int processedInFolder = 0;
+                                int nextProgressAt = 1000;
+                                while (index < items.Count)
                                 {
-                                    c.OnServer = false;
-                                    c.IsArchived = true;
+                                    List<MailIndexEntry> chunk = new List<MailIndexEntry>();
+                                    long chunkBytes = 0;
+                                    while (index < items.Count)
+                                    {
+                                        MailIndexEntry next = items[index];
+                                        if (chunk.Count > 0 &&
+                                            (chunk.Count >= MaxBatchCount || chunkBytes + next.SizeBytes > MaxBatchBytes))
+                                        {
+                                            break;
+                                        }
+                                        chunk.Add(next);
+                                        chunkBytes += next.SizeBytes;
+                                        index++;
+                                    }
+
+                                    List<long> uids = chunk.Select(c => c.Uid).ToList();
+                                    ImapDeleteResult del = imap.DeleteMessagesFromServer(
+                                        rawFolder, uids, trashRaw, grp.Key.UidValidity);
+
+                                    HashSet<long> deleted = new HashSet<long>(del.DeletedUids);
+                                    HashSet<long> missing = new HashSet<long>(del.MissingUids);
+                                    foreach (MailIndexEntry c in chunk)
+                                    {
+                                        if (deleted.Contains(c.Uid) || missing.Contains(c.Uid))
+                                        {
+                                            c.OnServer = false;
+                                            c.IsArchived = true;
+                                            if (missing.Contains(c.Uid)) missingCount++;
+                                            else removedCount++;
+                                        }
+                                    }
+
+                                    failedCount += del.FailedUids.Count;
+                                    foreach (long failedUid in del.FailedUids)
+                                    {
+                                        if (failedLogged >= 20) break;
+                                        AppendLog("UID " + failedUid + " не удалён — пропущен.");
+                                        failedLogged++;
+                                    }
+
+                                    processedInFolder += chunk.Count;
+                                    if (processedInFolder >= nextProgressAt)
+                                    {
+                                        AppendLog("Папка " + items[0].FolderDisplay + ": обработано " +
+                                            processedInFolder + " из " + items.Count + ".");
+                                        while (nextProgressAt <= processedInFolder) nextProgressAt += 1000;
+                                    }
                                 }
-                                removedCount += chunk.Count;
+                            }
+                            catch (Exception ex)
+                            {
+                                AppendLog("Папка " + items[0].FolderDisplay + ": ОШИБКА — " + ex.Message);
+                            }
+                            finally
+                            {
+                                // Сохраняем отметки после каждой папки, чтобы при сбое
+                                // не потерять уже удалённые с сервера письма.
+                                _store.SaveIndex();
                             }
                         }
 
-                        if (emptyTrash && !string.IsNullOrEmpty(trashRaw))
+                        if (emptyTrash && removedCount > 0 && !string.IsNullOrEmpty(trashRaw))
                         {
                             AppendLog("Очистка Корзины на сервере (" + trash.DisplayName + ")...");
-                            imap.EmptyTrash(trashRaw);
+                            try
+                            {
+                                imap.EmptyTrash(trashRaw);
+                            }
+                            catch (Exception ex)
+                            {
+                                AppendLog("Корзина не очищена: " + ex.Message);
+                            }
                         }
 
                         long usedKb, limitKb;
@@ -165,8 +232,8 @@ namespace Pemail.UI
                             AppendLog("Текущая квота: " + acc.FormatQuota());
                         }
 
-                        _store.SaveIndex();
-                        AppendLog("Готово! Удалено с сервера писем: " + removedCount + ".");
+                        AppendLog(string.Format("Готово! Удалено: {0}, уже отсутствовали на сервере: {1}, пропущено: {2}.",
+                            removedCount, missingCount, failedCount));
                     }
                 });
 

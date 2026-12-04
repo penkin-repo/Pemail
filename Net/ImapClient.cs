@@ -22,6 +22,21 @@ namespace Pemail.Net
         public byte[] RawBytes { get; set; }
     }
 
+    public class ImapDeleteResult
+    {
+        public long UidValidity { get; set; }
+        public List<long> DeletedUids { get; private set; }
+        public List<long> MissingUids { get; private set; }
+        public List<long> FailedUids { get; private set; }
+
+        public ImapDeleteResult()
+        {
+            DeletedUids = new List<long>();
+            MissingUids = new List<long>();
+            FailedUids = new List<long>();
+        }
+    }
+
     public class ImapClient : IDisposable
     {
         private TcpClient _tcp;
@@ -263,25 +278,113 @@ namespace Pemail.Net
             return msg;
         }
 
-        public void DeleteMessagesFromServer(string rawFolderName, List<long> uids, string trashFolderRaw)
+        /// <summary>
+        /// Переносит письма в Корзину и удаляет их из исходной папки.
+        /// Gmail на COPY пачки, в которой есть несуществующий UID, отвечает
+        /// "NO System Error (Failure)" и срывает всю пачку. Поэтому сначала
+        /// проверяем, какие UID реально есть в папке, а при ошибке COPY дробим
+        /// пачку пополам вплоть до одного письма — проблемное не блокирует остальные.
+        /// </summary>
+        public ImapDeleteResult DeleteMessagesFromServer(string rawFolderName, List<long> uids, string trashFolderRaw, long expectedUidValidity)
         {
-            if (uids == null || uids.Count == 0) return;
-            SelectFolder(rawFolderName, false);
+            ImapDeleteResult result = new ImapDeleteResult();
+            if (uids == null || uids.Count == 0) return result;
 
-            string uidSet = string.Join(",", uids);
-            bool isAlreadyTrash = !string.IsNullOrEmpty(trashFolderRaw) && string.Equals(rawFolderName, trashFolderRaw, StringComparison.OrdinalIgnoreCase);
+            ImapSelectResult sel = SelectFolder(rawFolderName, false);
+            result.UidValidity = sel.UidValidity;
+
+            if (expectedUidValidity > 0 && sel.UidValidity > 0 && sel.UidValidity != expectedUidValidity)
+            {
+                throw new IOException("UIDVALIDITY папки " + rawFolderName + " изменился (" +
+                    expectedUidValidity + " -> " + sel.UidValidity +
+                    "). Локальный индекс устарел: выполните полную синхронизацию (Ctrl+Shift+R) и повторите очистку.");
+            }
+
+            List<long> existing = FilterExistingUids(uids, result.MissingUids);
+            bool isAlreadyTrash = !string.IsNullOrEmpty(trashFolderRaw) &&
+                string.Equals(rawFolderName, trashFolderRaw, StringComparison.OrdinalIgnoreCase);
 
             if (!string.IsNullOrEmpty(trashFolderRaw) && !isAlreadyTrash)
             {
-                List<string> copyResp = SendCommand("UID COPY " + uidSet + " " + QuoteImap(trashFolderRaw));
-                EnsureOk(copyResp, "Не удалось перенести письма в корзину");
+                CopyToTrashRecursive(existing, trashFolderRaw, result);
+            }
+            else
+            {
+                result.DeletedUids.AddRange(existing);
             }
 
-            List<string> storeResp = SendCommand("UID STORE " + uidSet + " +FLAGS.SILENT (\\Deleted)");
-            EnsureOk(storeResp, "Не удалось пометить письма на удаление");
+            if (result.DeletedUids.Count > 0)
+            {
+                string deletedSet = string.Join(",", result.DeletedUids);
+                List<string> storeResp = SendCommand("UID STORE " + deletedSet + " +FLAGS.SILENT (\\Deleted)");
+                EnsureOk(storeResp, "Не удалось пометить письма на удаление");
 
-            List<string> expResp = SendCommand("EXPUNGE");
-            EnsureOk(expResp, "Не удалось выполнить EXPUNGE");
+                List<string> expResp = SendCommand("EXPUNGE");
+                EnsureOk(expResp, "Не удалось выполнить EXPUNGE");
+            }
+
+            return result;
+        }
+
+        /// <summary>
+        /// Оставляет только UID, которые есть в открытой папке; отсутствующие
+        /// складывает в missing. Gmail валит COPY из-за любого "мёртвого" UID.
+        /// </summary>
+        private List<long> FilterExistingUids(List<long> uids, List<long> missing)
+        {
+            List<long> unique = new List<long>();
+            HashSet<long> seen = new HashSet<long>();
+            foreach (long uid in uids)
+            {
+                if (uid > 0 && seen.Add(uid)) unique.Add(uid);
+            }
+
+            const int BatchSize = 200;
+            HashSet<long> found = new HashSet<long>();
+            for (int i = 0; i < unique.Count; i += BatchSize)
+            {
+                int count = Math.Min(BatchSize, unique.Count - i);
+                List<long> part = unique.GetRange(i, count);
+                List<long> hits = SendSearch("UID SEARCH UID " + string.Join(",", part));
+                foreach (long hit in hits) found.Add(hit);
+            }
+
+            List<long> existing = new List<long>();
+            foreach (long uid in unique)
+            {
+                if (found.Contains(uid)) existing.Add(uid);
+                else missing.Add(uid);
+            }
+            return existing;
+        }
+
+        /// <summary>
+        /// Копирует пачку в Корзину. При NO от сервера рекурсивно делит пачку,
+        /// чтобы один проблемный UID не мешал удалить остальные.
+        /// </summary>
+        private void CopyToTrashRecursive(List<long> uids, string trashFolderRaw, ImapDeleteResult result)
+        {
+            if (uids.Count == 0) return;
+
+            string uidSet = string.Join(",", uids);
+            try
+            {
+                List<string> copyResp = SendCommand("UID COPY " + uidSet + " " + QuoteImap(trashFolderRaw));
+                EnsureOk(copyResp, "Не удалось перенести письма в корзину");
+                result.DeletedUids.AddRange(uids);
+            }
+            catch (IOException)
+            {
+                if (uids.Count == 1)
+                {
+                    result.FailedUids.Add(uids[0]);
+                    return;
+                }
+
+                int mid = uids.Count / 2;
+                CopyToTrashRecursive(uids.GetRange(0, mid), trashFolderRaw, result);
+                CopyToTrashRecursive(uids.GetRange(mid, uids.Count - mid), trashFolderRaw, result);
+            }
         }
 
         public void EmptyTrash(string trashFolderRaw)
@@ -290,9 +393,18 @@ namespace Pemail.Net
             SelectFolder(trashFolderRaw, false);
             List<long> uids = SearchAllUids();
             if (uids.Count == 0) return;
-            string uidSet = string.Join(",", uids);
-            SendCommand("UID STORE " + uidSet + " +FLAGS.SILENT (\\Deleted)");
-            SendCommand("EXPUNGE");
+
+            const int BatchSize = 500;
+            for (int i = 0; i < uids.Count; i += BatchSize)
+            {
+                int count = Math.Min(BatchSize, uids.Count - i);
+                string uidSet = string.Join(",", uids.GetRange(i, count));
+                List<string> storeResp = SendCommand("UID STORE " + uidSet + " +FLAGS.SILENT (\\Deleted)");
+                EnsureOk(storeResp, "Не удалось пометить письма в Корзине на удаление");
+            }
+
+            List<string> expResp = SendCommand("EXPUNGE");
+            EnsureOk(expResp, "Не удалось очистить Корзину");
         }
 
         public void AppendMessage(string rawFolderName, byte[] rawEml)
