@@ -13,6 +13,7 @@ using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
 using System.Windows.Documents;
 using System.Windows.Input;
+using System.Windows.Interop;
 using System.Windows.Media;
 using Microsoft.Win32;
 using Pemail.Models;
@@ -54,11 +55,37 @@ namespace Pemail.UI
         private bool _isDirty;
         private bool _suppressDirty;
 
+        private bool _suppressMinimizeHandling;
+        private HwndSource _hwndSource;
+        private const int WM_SYSCOMMAND = 0x0112;
+        private const int SC_MINIMIZE = 0xF020;
+
         public bool SentSuccessfully { get; private set; }
         public bool DraftChanged { get; private set; }
         public string CurrentDraftId { get { return _draftId; } }
         public int SentCount { get; private set; }
         public string LastWarning { get; private set; }
+
+        /// <summary>Письмо свернуто в панель вкладок главного окна.</summary>
+        public bool IsMinimizedToPanel { get; private set; }
+
+        public event EventHandler MinimizedToPanel;
+        public event EventHandler RestoredFromPanel;
+        public event EventHandler HeaderChanged;
+
+        /// <summary>Короткая подпись для вкладки в панели главного окна.</summary>
+        public string HeaderLabel
+        {
+            get
+            {
+                string subject = TxtSubject == null ? null : TxtSubject.Text;
+                if (!string.IsNullOrWhiteSpace(subject)) return subject.Trim();
+                if (TglBatch != null && TglBatch.IsChecked == true) return "Рассылка по списку";
+                string to = TxtTo == null ? null : TxtTo.Text;
+                if (!string.IsNullOrWhiteSpace(to)) return "Кому: " + to.Trim();
+                return string.IsNullOrEmpty(_draftId) ? "Новое письмо" : "Черновик";
+            }
+        }
 
         public ComposeWindow(
             ArchiveStore store,
@@ -227,6 +254,13 @@ namespace Pemail.UI
         private void Field_TextChanged(object sender, TextChangedEventArgs e)
         {
             MarkDirty();
+            RaiseHeaderChanged();
+        }
+
+        private void RaiseHeaderChanged()
+        {
+            EventHandler handler = HeaderChanged;
+            if (handler != null) handler(this, EventArgs.Empty);
         }
 
         private void LoadRichBodyFromXaml(string xaml, string fallbackPlain)
@@ -1153,6 +1187,7 @@ namespace Pemail.UI
         private void RecipientBox_TextChanged(object sender, TextChangedEventArgs e)
         {
             MarkDirty();
+            RaiseHeaderChanged();
             if (_suppressSuggest) return;
             TextBox tb = sender as TextBox;
             _activeRecipientBox = tb;
@@ -1293,8 +1328,57 @@ namespace Pemail.UI
             RebuildAttachmentChips();
         }
 
+        private void Window_PreviewDragOver(object sender, DragEventArgs e)
+        {
+            // Перехватываем только файлы; обычный текст и перетаскивание внутри
+            // RichTextBox должны работать как раньше.
+            if (!e.Data.GetDataPresent(DataFormats.FileDrop)) return;
+            e.Effects = DragDropEffects.Copy;
+            e.Handled = true;
+        }
+
+        private void Window_PreviewDrop(object sender, DragEventArgs e)
+        {
+            if (!e.Data.GetDataPresent(DataFormats.FileDrop)) return;
+            string[] paths = e.Data.GetData(DataFormats.FileDrop) as string[];
+            if (paths == null || paths.Length == 0) return;
+            e.Handled = true;
+
+            int added = 0;
+            int skipped = 0;
+            foreach (string path in paths)
+            {
+                if (string.IsNullOrEmpty(path) || !File.Exists(path) || _attachments.Contains(path))
+                {
+                    skipped++;
+                    continue;
+                }
+                _attachments.Add(path);
+                added++;
+            }
+
+            if (added == 0)
+            {
+                SetStatus("Эти файлы уже прикреплены или недоступны.");
+                return;
+            }
+
+            MarkDirty();
+            RebuildAttachmentChips();
+
+            string message = added == 1 && paths.Length == 1
+                ? "Файл добавлен во вложение: " + Path.GetFileName(paths[0])
+                : string.Format("Добавлено вложений: {0}.", added);
+            if (skipped > 0) message += string.Format(" Пропущено: {0}.", skipped);
+            SetStatus(message);
+        }
+
         private void RebuildAttachmentChips()
         {
+            if (TxtDropHint != null)
+            {
+                TxtDropHint.Visibility = _attachments.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+            }
             PanelAttachments.Children.Clear();
             foreach (string path in _attachments)
             {
@@ -1347,6 +1431,7 @@ namespace Pemail.UI
         private void TglBatch_Click(object sender, RoutedEventArgs e)
         {
             MarkDirty();
+            RaiseHeaderChanged();
             ApplyBatchModeUi(TglBatch.IsChecked == true);
         }
 
@@ -1556,6 +1641,11 @@ namespace Pemail.UI
                 PrgSend.IsIndeterminate = false;
                 PrgSend.Visibility = Visibility.Collapsed;
             }
+        }
+
+        private void ShowSendStage(string text)
+        {
+            Dispatcher.BeginInvoke(new Action(() => SetStatus(text, true, true)));
         }
 
         private void CmbSavedLists_SelectionChanged(object sender, SelectionChangedEventArgs e)
@@ -1793,7 +1883,7 @@ namespace Pemail.UI
             _isSending = true;
             BtnSend.IsEnabled = false;
             BtnSaveDraft.IsEnabled = false;
-            SetStatus("Отправка письма...", true, true);
+            SetStatus("Подготовка письма к отправке...", true, true);
             bool saveServer = ChkSaveOnServer.IsChecked == true;
             string to = TxtTo.Text.Trim().TrimEnd(',', ';').Trim();
             string cc = TxtCc.Text.Trim().TrimEnd(',', ';').Trim();
@@ -1808,8 +1898,10 @@ namespace Pemail.UI
             {
                 await Task.Run(() =>
                 {
+                    ShowSendStage("Формирование письма и вложений...");
+                    MailLog.Info("SEND", "Формирование MIME. Вложений: " + files.Count + ".");
                     byte[] rawMime = SmtpClientEx.BuildMimeMessage(acc.DisplayName, acc.Email, to, cc, subj, body, _inReplyTo, _references, files, htmlBody);
-                    SmtpClientEx.Send(acc, recipients, rawMime);
+                    SmtpClientEx.Send(acc, recipients, rawMime, ShowSendStage);
 
                     // Сохраняем адреса получателей в contacts.json для будущих автоподсказок
                     _store.RecordSentContacts(to, cc);
@@ -1825,7 +1917,11 @@ namespace Pemail.UI
                         {
                             using (ImapClient imap = new ImapClient())
                             {
+                                ShowSendStage("SMTP: письмо принято. Подключение к IMAP для сохранения копии...");
+                                MailLog.Info("IMAP", "Подключение для сохранения копии отправленного письма.");
                                 imap.Connect(acc);
+                                MailLog.Info("IMAP", "Подключение и авторизация выполнены. Поиск папки «Отправленные».");
+                                ShowSendStage("SMTP: письмо принято. Проверка папки «Отправленные»...");
                                 List<MailFolderInfo> folders = imap.ListFolders();
                                 MailFolderInfo sent = folders.FirstOrDefault(f => f.IsSent && f.IsSelectable);
                                 if (sent != null)
@@ -1846,12 +1942,16 @@ namespace Pemail.UI
                         }
                         catch (Exception imapEx)
                         {
+                            MailLog.Error("IMAP", "Не удалось обработать серверную копию отправленного письма.", imapEx);
                             imapWarning = "Письмо отправлено по SMTP, но не удалось положить копию на сервер (IMAP): " + imapEx.Message;
                         }
                     }
 
+                    ShowSendStage("Сохранение локальной копии отправленного письма...");
+                    MailLog.Info("LOCAL", "Сохранение локальной копии отправленного письма.");
                     _store.SaveMessage(acc.Id, sentRaw, sentDisplay, 0, 0, rawMime, true, appended, !appended);
                     _store.SaveIndex();
+                    MailLog.Info("SEND", "Отправка и локальное сохранение успешно завершены.");
                 });
 
                 if (!string.IsNullOrEmpty(_draftId))
@@ -1864,12 +1964,16 @@ namespace Pemail.UI
                 LastWarning = imapWarning;
                 SentSuccessfully = true;
                 SentCount = 1;
+                // OnClosing блокирует закрытие при _isSending, поэтому сбрасываем флаг до Close.
+                _isSending = false;
                 Close();
             }
             catch (Exception ex)
             {
-                SetStatus(null);
-                MessageBox.Show("Ошибка отправки: " + ex.Message, "SMTP", MessageBoxButton.OK, MessageBoxImage.Error);
+                MailLog.Error("SEND", "Ошибка отправки письма.", ex);
+                SetStatus("Ошибка: " + ex.Message);
+                MessageBox.Show("Ошибка отправки: " + ex.Message + "\n\nЖурнал: " + MailLog.CurrentLogPath,
+                    "SMTP", MessageBoxButton.OK, MessageBoxImage.Error);
             }
             finally
             {
@@ -2170,6 +2274,98 @@ namespace Pemail.UI
                 failedDetails.Count > 0 ? MessageBoxImage.Warning : MessageBoxImage.Information);
         }
 
+        protected override void OnStateChanged(EventArgs e)
+        {
+            base.OnStateChanged(e);
+            if (WindowState == WindowState.Minimized && !_suppressMinimizeHandling && !IsMinimizedToPanel)
+            {
+                // Если главное окно свернули целиком, не превращаем письма во вкладки:
+                // они восстановятся вместе с главным окном.
+                Window owner = Owner;
+                if (owner != null && owner.WindowState == WindowState.Minimized) return;
+                MinimizeToPanel();
+            }
+        }
+
+        protected override void OnSourceInitialized(EventArgs e)
+        {
+            base.OnSourceInitialized(e);
+            _hwndSource = PresentationSource.FromVisual(this) as HwndSource;
+            if (_hwndSource != null)
+            {
+                _hwndSource.AddHook(ComposeWindowProc);
+            }
+        }
+
+        protected override void OnClosed(EventArgs e)
+        {
+            if (_hwndSource != null)
+            {
+                _hwndSource.RemoveHook(ComposeWindowProc);
+                _hwndSource = null;
+            }
+            base.OnClosed(e);
+        }
+
+        /// <summary>
+        /// Перехватываем SC_MINIMIZE до того, как Windows его обработает:
+        /// иначе вместе с окном письма сворачивается всё приложение.
+        /// </summary>
+        private IntPtr ComposeWindowProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
+        {
+            if (msg == WM_SYSCOMMAND && ((int)wParam & 0xFFF0) == SC_MINIMIZE)
+            {
+                handled = true;
+                if (!IsMinimizedToPanel)
+                {
+                    Dispatcher.BeginInvoke(new Action(MinimizeToPanel));
+                }
+            }
+            return IntPtr.Zero;
+        }
+
+        /// <summary>
+        /// Прячет окно письма и сообщает главному окну, что пора показать вкладку.
+        /// Так кнопка «Свернуть» не сворачивает всё приложение.
+        /// </summary>
+        public void MinimizeToPanel()
+        {
+            if (IsMinimizedToPanel) return;
+            _suppressMinimizeHandling = true;
+            try
+            {
+                Hide();
+                WindowState = WindowState.Normal;
+                IsMinimizedToPanel = true;
+            }
+            finally
+            {
+                _suppressMinimizeHandling = false;
+            }
+            EventHandler handler = MinimizedToPanel;
+            if (handler != null) handler(this, EventArgs.Empty);
+        }
+
+        /// <summary>Возвращает письмо из панели вкладок в отдельное окно.</summary>
+        public void RestoreFromPanel()
+        {
+            _suppressMinimizeHandling = true;
+            try
+            {
+                IsMinimizedToPanel = false;
+                if (WindowState == WindowState.Minimized) WindowState = WindowState.Normal;
+                Show();
+                if (WindowState != WindowState.Normal) WindowState = WindowState.Normal;
+                Activate();
+            }
+            finally
+            {
+                _suppressMinimizeHandling = false;
+            }
+            EventHandler handler = RestoredFromPanel;
+            if (handler != null) handler(this, EventArgs.Empty);
+        }
+
         protected override void OnClosing(CancelEventArgs e)
         {
             if (_isBatchSending)
@@ -2223,6 +2419,20 @@ namespace Pemail.UI
                 catch { }
             }
             _tempAttachmentFiles.Clear();
+        }
+
+        private void BtnOpenLog_Click(object sender, RoutedEventArgs e)
+        {
+            try
+            {
+                MailLog.Info("UI", "Открытие журнала диагностики.");
+                System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(MailLog.CurrentLogPath) { UseShellExecute = true });
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show("Не удалось открыть журнал: " + ex.Message + "\n" + MailLog.CurrentLogPath,
+                    "Журнал", MessageBoxButton.OK, MessageBoxImage.Error);
+            }
         }
 
         private void BtnCancel_Click(object sender, RoutedEventArgs e)

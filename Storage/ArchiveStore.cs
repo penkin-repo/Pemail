@@ -60,6 +60,7 @@ namespace Pemail.Storage
         public void LoadAll()
         {
             bool indexMigrated = false;
+            List<MailIndexEntry> removedLabelEntries = new List<MailIndexEntry>();
             lock (_sync)
             {
                 if (File.Exists(_accountsFile))
@@ -102,6 +103,25 @@ namespace Pemail.Storage
                                     string.Equals(e.FolderDisplay, "Отправленные", StringComparison.OrdinalIgnoreCase))
                                 {
                                     e.FolderDisplay = "Sent";
+                                    indexMigrated = true;
+                                }
+                            }
+
+                            // 3) у Gmail метки «Важное» и «Помеченные» отдаются как папки и дублируют обычные письма:
+                            //    такие записи убираем из индекса вместе с локальными копиями
+                            HashSet<string> gmailAccountIds = new HashSet<string>(
+                                Accounts.Where(a => a.Provider == MailProvider.Gmail).Select(a => a.Id));
+                            if (gmailAccountIds.Count > 0)
+                            {
+                                removedLabelEntries = Entries.Where(e =>
+                                    gmailAccountIds.Contains(e.AccountId) &&
+                                    MailFolderInfo.IsIgnoredGmailLabelName(e.FolderDisplay)).ToList();
+                                if (removedLabelEntries.Count > 0)
+                                {
+                                    foreach (MailIndexEntry e in removedLabelEntries)
+                                    {
+                                        Entries.Remove(e);
+                                    }
                                     indexMigrated = true;
                                 }
                             }
@@ -148,6 +168,30 @@ namespace Pemail.Storage
             if (indexMigrated)
             {
                 SaveIndex();
+            }
+            if (removedLabelEntries.Count > 0)
+            {
+                foreach (MailIndexEntry rem in removedLabelEntries)
+                {
+                    TryDeleteLocalFile(rem);
+                }
+
+                // Удаляем и сами каталоги папок-меток — вместе с файлами, оставшимися
+                // от прежних версий без записи в индексе.
+                List<string> labelDirs = new List<string>();
+                foreach (MailIndexEntry rem in removedLabelEntries)
+                {
+                    string dir = Path.Combine(_archiveDir, rem.AccountId, SanitizePathPart(rem.FolderDisplay));
+                    if (!labelDirs.Contains(dir)) labelDirs.Add(dir);
+                }
+                foreach (string dir in labelDirs)
+                {
+                    try
+                    {
+                        if (Directory.Exists(dir)) Directory.Delete(dir, true);
+                    }
+                    catch { }
+                }
             }
         }
 
@@ -647,6 +691,47 @@ namespace Pemail.Storage
             }
         }
 
+        /// <summary>
+        /// Наибольший известный UID папки для указанной UIDVALIDITY.
+        /// Ноль означает, что локальных писем этой папки ещё нет и нужен полный поиск.
+        /// </summary>
+        public long GetFolderMaxUid(string accountId, string folderRaw, long uidValidity)
+        {
+            lock (_sync)
+            {
+                long maxUid = 0;
+                foreach (MailIndexEntry e in Entries)
+                {
+                    if (e.AccountId != accountId) continue;
+                    if (e.UidValidity != uidValidity) continue;
+                    if (!string.Equals(e.FolderRaw, folderRaw, StringComparison.OrdinalIgnoreCase)) continue;
+                    if (e.Uid > maxUid) maxUid = e.Uid;
+                }
+                return maxUid;
+            }
+        }
+
+        /// <summary>
+        /// Количество локальных писем папки, которые, по данным индекса, есть на сервере.
+        /// Позволяет пропустить фоновую догрузку папки, которая уже скачана целиком.
+        /// </summary>
+        public int CountFolderOnServer(string accountId, string folderRaw, long uidValidity)
+        {
+            lock (_sync)
+            {
+                int count = 0;
+                foreach (MailIndexEntry e in Entries)
+                {
+                    if (e.AccountId != accountId) continue;
+                    if (e.UidValidity != uidValidity) continue;
+                    if (!e.OnServer) continue;
+                    if (!string.Equals(e.FolderRaw, folderRaw, StringComparison.OrdinalIgnoreCase)) continue;
+                    count++;
+                }
+                return count;
+            }
+        }
+
         public bool HasMessage(string accountId, string folderRaw, long uidValidity, long uid)
         {
             lock (_sync)
@@ -745,19 +830,6 @@ namespace Pemail.Storage
             string relPath = Path.Combine(relDir, fileName);
             string fullPath = Path.Combine(_archiveDir, relPath);
 
-            if (CompressArchive)
-            {
-                using (FileStream fs = File.Create(fullPath))
-                using (GZipStream gz = new GZipStream(fs, CompressionLevel.Fastest))
-                {
-                    gz.Write(rawEml, 0, rawEml.Length);
-                }
-            }
-            else
-            {
-                File.WriteAllBytes(fullPath, rawEml);
-            }
-
             string searchBody = MimeParser.ExtractPlainTextForSearch(parsed);
             string snippet = searchBody.Length > 140 ? searchBody.Substring(0, 140) + "…" : searchBody;
 
@@ -793,6 +865,35 @@ namespace Pemail.Storage
             List<MailIndexEntry> replacedPending = null;
             lock (_sync)
             {
+                // Одно и то же письмо может прийти одновременно из фоновой догрузки
+                // и из ручной синхронизации — второй раз файл и запись не создаём.
+                if (uid > 0)
+                {
+                    foreach (MailIndexEntry e in Entries)
+                    {
+                        if (e.Uid == uid &&
+                            e.AccountId == accountId &&
+                            e.UidValidity == uidValidity &&
+                            string.Equals(e.FolderRaw, folderRaw, StringComparison.OrdinalIgnoreCase))
+                        {
+                            return e;
+                        }
+                    }
+                }
+
+                if (CompressArchive)
+                {
+                    using (FileStream fs = File.Create(fullPath))
+                    using (GZipStream gz = new GZipStream(fs, CompressionLevel.Fastest))
+                    {
+                        gz.Write(rawEml, 0, rawEml.Length);
+                    }
+                }
+                else
+                {
+                    File.WriteAllBytes(fullPath, rawEml);
+                }
+
                 if (uid > 0 && !string.IsNullOrWhiteSpace(parsed.MessageId))
                 {
                     replacedPending = Entries.Where(e =>

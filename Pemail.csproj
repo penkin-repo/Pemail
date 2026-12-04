@@ -56,6 +56,7 @@
     <Compile Include="Mime\MimeParser.cs" />
     <Compile Include="Net\ImapClient.cs" />
     <Compile Include="Net\GoogleOAuth.cs" />
+    <Compile Include="Net\MailLog.cs" />
     <Compile Include="Net\SmtpClientEx.cs" />
     <Compile Include="Storage\ArchiveStore.cs" />
     <Compile Include="Storage\SmartSearch.cs" />

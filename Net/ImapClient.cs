@@ -182,21 +182,43 @@ namespace Pemail.Net
 
         public List<long> SearchAllUids()
         {
-            List<string> lines = SendCommand("UID SEARCH ALL");
+            return SendSearch("UID SEARCH ALL");
+        }
+
+        /// <summary>
+        /// UID писем, начиная с minUid включительно. Используется для быстрой
+        /// проверки почты: сервер перечисляет только новые письма, а не всю папку.
+        /// </summary>
+        public List<long> SearchUidsSince(long minUid)
+        {
+            if (minUid <= 1) return SearchAllUids();
+
+            List<long> all = SendSearch("UID SEARCH UID " + minUid + ":*");
+            // По RFC 3501 диапазон "n:*" при n больше максимального UID всё равно
+            // возвращает письмо с наибольшим UID, поэтому такие ответы отбрасываем.
+            List<long> result = new List<long>();
+            foreach (long uid in all)
+            {
+                if (uid >= minUid) result.Add(uid);
+            }
+            return result;
+        }
+
+        private List<long> SendSearch(string command)
+        {
+            List<string> lines = SendCommand(command);
             EnsureOk(lines, "Не удалось получить список UID");
             List<long> uids = new List<long>();
             foreach (string line in lines)
             {
-                if (line.StartsWith("* SEARCH", StringComparison.OrdinalIgnoreCase))
+                if (!line.StartsWith("* SEARCH", StringComparison.OrdinalIgnoreCase)) continue;
+                string rest = line.Substring(8).Trim();
+                if (string.IsNullOrEmpty(rest)) continue;
+                string[] parts = rest.Split(new char[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
+                foreach (string p in parts)
                 {
-                    string rest = line.Substring(8).Trim();
-                    if (string.IsNullOrEmpty(rest)) continue;
-                    string[] parts = rest.Split(new char[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
-                    foreach (string p in parts)
-                    {
-                        long u;
-                        if (long.TryParse(p, out u)) uids.Add(u);
-                    }
+                    long u;
+                    if (long.TryParse(p, out u)) uids.Add(u);
                 }
             }
             return uids;

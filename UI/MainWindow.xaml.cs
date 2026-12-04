@@ -8,6 +8,7 @@ using System.Runtime.InteropServices;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
 using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
@@ -34,11 +35,16 @@ namespace Pemail.UI
         private MailIndexEntry _currentEntry;
         private ParsedEmail _currentParsed;
         private bool _allowExternalImages;
-        private bool _isSyncing;
+        private volatile bool _isSyncing;
+        private volatile bool _isBackfilling;
         private readonly DispatcherTimer _searchDebounceTimer;
         private readonly DispatcherTimer _zoomPollTimer;
         private bool _suppressSearchSuggest;
         private bool _browserDocLoaded;
+        private readonly List<ComposeWindow> _composeWindows = new List<ComposeWindow>();
+        private readonly Dictionary<ComposeWindow, Border> _composeTabs = new Dictionary<ComposeWindow, Border>();
+        private int _lastNewComposeTick;
+        private int _lastReplyShortcutTick;
 
         private const int WM_KEYDOWN = 0x0100;
         private const int WM_MOUSEWHEEL = 0x020A;
@@ -104,15 +110,26 @@ namespace Pemail.UI
             UpdateThemeIcon();
             UpdateZoomButton();
             string dataDir = IOPath.Combine(AppDomain.CurrentDomain.BaseDirectory, "PemailData");
+            Stopwatch startupSw = Stopwatch.StartNew();
             _store = new ArchiveStore(dataDir);
+            MailLog.Info("STARTUP", string.Format("Индекс загружен за {0:0.00} с ({1} писем).",
+                startupSw.Elapsed.TotalSeconds, _store.Entries.Count));
             RebuildFolderTree();
             RefreshMessageList();
             UpdateQuotaBar();
+            MailLog.Info("STARTUP", string.Format("Окно подготовлено за {0:0.00} с.",
+                startupSw.Elapsed.TotalSeconds));
         }
 
         protected override void OnClosing(System.ComponentModel.CancelEventArgs e)
         {
             SyncZoomFromBrowser();
+            // Сначала закрываем окна писем: они могут показать вопрос о сохранении черновика.
+            if (!TryCloseComposeWindows())
+            {
+                e.Cancel = true;
+                return;
+            }
             base.OnClosing(e);
         }
 
@@ -127,8 +144,7 @@ namespace Pemail.UI
         private void Window_PreviewKeyDown(object sender, KeyEventArgs e)
         {
             ModifierKeys mods = Keyboard.Modifiers;
-            bool isFastSync = (e.Key == Key.R && mods == ModifierKeys.Control) ||
-                              (e.Key == Key.F5 && mods == ModifierKeys.None);
+            bool isFastSync = e.Key == Key.F5 && mods == ModifierKeys.None;
             bool isFullSync = e.Key == Key.R && mods == (ModifierKeys.Control | ModifierKeys.Shift);
 
             if (isFastSync || isFullSync)
@@ -138,7 +154,52 @@ namespace Pemail.UI
                 {
                     RunSyncAsync(isFastSync);
                 }
+                return;
             }
+
+            if (e.Key == Key.N && mods == ModifierKeys.Control)
+            {
+                if (TryBeginShortcut(ref _lastNewComposeTick))
+                {
+                    e.Handled = true;
+                    OpenNewCompose();
+                }
+                return;
+            }
+
+            if (e.Key == Key.R && mods == ModifierKeys.Control && !IsTextInputFocused())
+            {
+                if (TryBeginShortcut(ref _lastReplyShortcutTick))
+                {
+                    e.Handled = true;
+                    ReplyToCurrentMessage();
+                }
+            }
+        }
+
+        private static bool TryBeginShortcut(ref int lastTick)
+        {
+            int now = Environment.TickCount;
+            if (unchecked(now - lastTick) < 300) return false;
+            lastTick = now;
+            return true;
+        }
+
+        private static bool IsTextInputFocused()
+        {
+            IInputElement focused = Keyboard.FocusedElement;
+            return focused is TextBoxBase || focused is PasswordBox;
+        }
+
+        private void OpenNewCompose()
+        {
+            OpenCompose(null, null, null, null, null, null);
+        }
+
+        private void ReplyToCurrentMessage()
+        {
+            if (_currentEntry == null || _currentParsed == null || _currentEntry.IsDraft) return;
+            BtnReply_Click(BtnReply, new RoutedEventArgs());
         }
 
         private void ComponentDispatcher_ThreadPreprocessMessage(ref MSG msg, ref bool handled)
@@ -149,8 +210,7 @@ namespace Pemail.UI
             {
                 int vk = msg.wParam.ToInt32();
                 ModifierKeys mods = Keyboard.Modifiers;
-                bool isFastSync = (vk == 0x52 && mods == ModifierKeys.Control) ||
-                                  (vk == 0x74 && mods == ModifierKeys.None);
+                bool isFastSync = vk == 0x74 && mods == ModifierKeys.None;
                 bool isFullSync = vk == 0x52 && mods == (ModifierKeys.Control | ModifierKeys.Shift);
                 if (isFastSync || isFullSync)
                 {
@@ -158,6 +218,26 @@ namespace Pemail.UI
                     if (!_isSyncing && BtnSync.IsEnabled)
                     {
                         RunSyncAsync(isFastSync);
+                    }
+                    return;
+                }
+
+                if (vk == 0x4E && mods == ModifierKeys.Control)
+                {
+                    if (TryBeginShortcut(ref _lastNewComposeTick))
+                    {
+                        handled = true;
+                        OpenNewCompose();
+                    }
+                    return;
+                }
+
+                if (vk == 0x52 && mods == ModifierKeys.Control && !IsTextInputFocused())
+                {
+                    if (TryBeginShortcut(ref _lastReplyShortcutTick))
+                    {
+                        handled = true;
+                        ReplyToCurrentMessage();
                     }
                     return;
                 }
@@ -440,6 +520,9 @@ namespace Pemail.UI
 
                     foreach (var grp in folders)
                     {
+                        // У Gmail «Важное» и «Помеченные» — это метки, а не отдельные папки.
+                        if (acc.Provider == MailProvider.Gmail && MailFolderInfo.IsIgnoredGmailLabelName(grp.Key)) continue;
+
                         string fIcon, fColor;
                         ResolveFolderIcon(grp.Key, out fIcon, out fColor);
                         TreeViewItem fNode = new TreeViewItem
@@ -922,14 +1005,22 @@ namespace Pemail.UI
                 return;
             }
 
+            // Не открываем один и тот же черновик дважды: иначе окна будут
+            // перезаписывать изменения друг друга.
+            foreach (ComposeWindow openWin in _composeWindows)
+            {
+                if (string.Equals(openWin.CurrentDraftId, draftId, StringComparison.Ordinal))
+                {
+                    if (openWin.IsMinimizedToPanel) openWin.RestoreFromPanel();
+                    else openWin.Activate();
+                    return;
+                }
+            }
+
             ComposeWindow win = new ComposeWindow(
                 _store, null, null, null, null, null, null, null, false,
-                null, null, null, null, draft)
-            {
-                Owner = this
-            };
-            win.ShowDialog();
-            HandleComposeClosed(win);
+                null, null, null, null, draft);
+            ShowComposeWindow(win);
         }
 
         private void ClearPreview()
@@ -960,6 +1051,7 @@ namespace Pemail.UI
             byte[] raw = _store.ReadRawEml(entry);
             if (raw == null)
             {
+                _currentParsed = null;
                 PanelHeader.Visibility = Visibility.Collapsed;
                 PanelAttachmentsBar.Visibility = Visibility.Collapsed;
                 BrowserBody.Visibility = Visibility.Collapsed;
@@ -1704,12 +1796,203 @@ namespace Pemail.UI
             }
             ComposeWindow win = new ComposeWindow(
                 _store, acc, to, cc, subj, body, inReplyTo, references, startInBatchMode,
-                forwardedHtml, forwardedPlain, initialAttachments, tempAttachmentFiles)
+                forwardedHtml, forwardedPlain, initialAttachments, tempAttachmentFiles);
+            // Не ShowDialog: письмо не блокирует главное окно, можно смотреть другие
+            // письма и копировать текст. Писем можно открыть сразу несколько.
+            ShowComposeWindow(win);
+        }
+
+        private void ShowComposeWindow(ComposeWindow win)
+        {
+            if (win == null) return;
+            win.Closed += ComposeWindow_Closed;
+            win.MinimizedToPanel += ComposeWindow_MinimizedToPanel;
+            win.RestoredFromPanel += ComposeWindow_RestoredFromPanel;
+            win.HeaderChanged += ComposeWindow_HeaderChanged;
+            _composeWindows.Add(win);
+
+            // Окно письма — самостоятельное (без Owner). Иначе сворачивание
+            // письма утягивает за собой главное окно. Центрируем вручную.
+            if (!double.IsNaN(win.Width) && !double.IsNaN(win.Height))
             {
-                Owner = this
-            };
-            win.ShowDialog();
+                win.WindowStartupLocation = WindowStartupLocation.Manual;
+                win.Left = Left + (ActualWidth - win.Width) / 2;
+                win.Top = Top + (ActualHeight - win.Height) / 2;
+            }
+
+            win.Show();
+            win.Activate();
+        }
+
+        private void ComposeWindow_Closed(object sender, EventArgs e)
+        {
+            ComposeWindow win = sender as ComposeWindow;
+            if (win == null) return;
+            win.Closed -= ComposeWindow_Closed;
+            win.MinimizedToPanel -= ComposeWindow_MinimizedToPanel;
+            win.RestoredFromPanel -= ComposeWindow_RestoredFromPanel;
+            win.HeaderChanged -= ComposeWindow_HeaderChanged;
+            RemoveComposeTab(win);
+            _composeWindows.Remove(win);
             HandleComposeClosed(win);
+        }
+
+        private void ComposeWindow_MinimizedToPanel(object sender, EventArgs e)
+        {
+            ComposeWindow win = sender as ComposeWindow;
+            if (win == null) return;
+            AddOrUpdateComposeTab(win);
+        }
+
+        private void ComposeWindow_RestoredFromPanel(object sender, EventArgs e)
+        {
+            RemoveComposeTab(sender as ComposeWindow);
+        }
+
+        private void ComposeWindow_HeaderChanged(object sender, EventArgs e)
+        {
+            ComposeWindow win = sender as ComposeWindow;
+            if (win == null) return;
+            Border tab;
+            if (_composeTabs.TryGetValue(win, out tab))
+            {
+                UpdateComposeTab(tab, win);
+            }
+        }
+
+        private void AddOrUpdateComposeTab(ComposeWindow win)
+        {
+            Border tab;
+            if (_composeTabs.TryGetValue(win, out tab))
+            {
+                UpdateComposeTab(tab, win);
+            }
+            else
+            {
+                tab = BuildComposeTab(win);
+                _composeTabs[win] = tab;
+                ComposeTabsHost.Children.Add(tab);
+            }
+            PanelComposeTabs.Visibility = Visibility.Visible;
+        }
+
+        private void RemoveComposeTab(ComposeWindow win)
+        {
+            if (win == null) return;
+            Border tab;
+            if (_composeTabs.TryGetValue(win, out tab))
+            {
+                ComposeTabsHost.Children.Remove(tab);
+                _composeTabs.Remove(win);
+            }
+            if (ComposeTabsHost.Children.Count == 0)
+            {
+                PanelComposeTabs.Visibility = Visibility.Collapsed;
+            }
+        }
+
+        private Border BuildComposeTab(ComposeWindow win)
+        {
+            Border tab = new Border
+            {
+                CornerRadius = new CornerRadius(5),
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(8, 3, 4, 3),
+                Margin = new Thickness(0, 0, 6, 0),
+                MinWidth = 150,
+                MaxWidth = 280,
+                Cursor = Cursors.Hand
+            };
+            tab.SetResourceReference(Border.BackgroundProperty, "BgSubtle");
+            tab.SetResourceReference(Border.BorderBrushProperty, "BorderSubtle");
+
+            DockPanel content = new DockPanel { LastChildFill = true };
+
+            Button close = new Button
+            {
+                Content = "×",
+                Width = 18,
+                Height = 18,
+                Padding = new Thickness(0),
+                Margin = new Thickness(6, 0, 0, 0),
+                BorderThickness = new Thickness(0),
+                Background = Brushes.Transparent,
+                FontSize = 12,
+                VerticalAlignment = VerticalAlignment.Center,
+                ToolTip = "Закрыть письмо"
+            };
+            close.SetResourceReference(Control.ForegroundProperty, "TextMuted");
+            DockPanel.SetDock(close, Dock.Right);
+
+            TextBlock label = new TextBlock
+            {
+                FontSize = 11.5,
+                VerticalAlignment = VerticalAlignment.Center,
+                TextTrimming = TextTrimming.CharacterEllipsis
+            };
+            label.SetResourceReference(TextBlock.ForegroundProperty, "TextPrimary");
+
+            content.Children.Add(close);
+            content.Children.Add(label);
+            tab.Child = content;
+            tab.ToolTip = "Свернутое письмо — нажмите, чтобы продолжить";
+
+            UpdateComposeTab(tab, win);
+
+            tab.MouseLeftButtonUp += delegate { RestoreComposeWindow(win); };
+            close.Click += delegate
+            {
+                RestoreComposeWindow(win);
+                win.Close();
+            };
+
+            return tab;
+        }
+
+        private void UpdateComposeTab(Border tab, ComposeWindow win)
+        {
+            if (tab == null || win == null) return;
+            DockPanel content = tab.Child as DockPanel;
+            if (content == null) return;
+            string header = win.HeaderLabel;
+            if (string.IsNullOrWhiteSpace(header)) header = "Письмо";
+            foreach (UIElement child in content.Children)
+            {
+                TextBlock label = child as TextBlock;
+                if (label != null)
+                {
+                    string shortHeader = header.Length > 40 ? header.Substring(0, 39) + "…" : header;
+                    label.Text = shortHeader;
+                    label.ToolTip = header;
+                }
+            }
+        }
+
+        private void RestoreComposeWindow(ComposeWindow win)
+        {
+            if (win == null) return;
+            win.RestoreFromPanel();
+        }
+
+        private bool TryCloseComposeWindows()
+        {
+            if (_composeWindows.Count == 0) return true;
+            List<ComposeWindow> snapshot = new List<ComposeWindow>(_composeWindows);
+            foreach (ComposeWindow win in snapshot)
+            {
+                if (win == null) continue;
+                // Показываем свернутое письмо, чтобы вопрос о сохранении черновика был виден.
+                if (win.IsMinimizedToPanel) win.RestoreFromPanel();
+                win.Close();
+                if (_composeWindows.Contains(win))
+                {
+                    MessageBox.Show(this,
+                        "Сначала завершите отправку письма в другом окне.",
+                        "Закрытие", MessageBoxButton.OK, MessageBoxImage.Information);
+                    return false;
+                }
+            }
+            return true;
         }
 
         private void HandleComposeClosed(ComposeWindow win)
@@ -1781,7 +2064,10 @@ namespace Pemail.UI
             SetSyncProgressActive(true);
             int totalDownloaded = 0;
             int totalReconciled = 0;
+            int totalNewUids = 0;
+            List<string> syncErrors = new List<string>();
             Stopwatch sw = Stopwatch.StartNew();
+            DateTime lastIndexSave = DateTime.UtcNow;
 
             try
             {
@@ -1791,6 +2077,8 @@ namespace Pemail.UI
                     foreach (AccountConfig acc in accounts)
                     {
                         SetStatus((fastInboxOnly ? "Быстрая проверка Входящих: " : "Синхронизация: ") + acc.DisplayName + "...");
+                        string currentFolder = string.Empty;
+                        Stopwatch accSw = Stopwatch.StartNew();
                         try
                         {
                             using (ImapClient imap = new ImapClient())
@@ -1821,28 +2109,62 @@ namespace Pemail.UI
                                         _store.SaveAccounts();
                                     }
 
+                                    // У Gmail помимо настоящих папок есть метки, которые сервер отдаёт как папки:
+                                    // \All («Вся почта»), «Важное» и «Помеченные». Они содержат те же письма,
+                                    // что и INBOX/другие папки, поэтому не скачиваем их, чтобы не было дублей.
+                                    bool gmailLabelFolders = acc.Provider == MailProvider.Gmail;
                                     folders = imap.ListFolders()
-                                        .Where(f => f.IsSelectable && !f.IsAllMail)
+                                        .Where(f => f.IsSelectable && !f.IsAllMail &&
+                                                    !(gmailLabelFolders && (f.IsImportant || f.IsStarred)))
                                         .ToList();
                                 }
 
                                 foreach (MailFolderInfo folder in folders)
                                 {
+                                    currentFolder = folder.DisplayName;
                                     SetStatus((fastInboxOnly ? "Быстрая проверка: " : string.Empty) + acc.DisplayName + " / " + folder.DisplayName + "...");
+                                    Stopwatch folderSw = Stopwatch.StartNew();
                                     ImapSelectResult sel = imap.SelectFolder(folder.RawName, !acc.MarkReadOnServer);
 
-                                    List<long> uids = sel.Exists > 0 ? imap.SearchAllUids() : new List<long>();
-                                    HashSet<long> serverUidSet = new HashSet<long>(uids);
+                                    // Быстрая проверка спрашивает сервер только о письмах новее уже скачанных.
+                                    // Полная синхронизация по-прежнему перебирает всю папку и делает сверку.
+                                    bool incremental = false;
+                                    List<long> uids;
+                                    if (fastInboxOnly)
+                                    {
+                                        long maxLocalUid = _store.GetFolderMaxUid(acc.Id, folder.RawName, sel.UidValidity);
+                                        if (maxLocalUid > 0)
+                                        {
+                                            uids = imap.SearchUidsSince(maxLocalUid + 1);
+                                            incremental = true;
+                                        }
+                                        else
+                                        {
+                                            uids = sel.Exists > 0 ? imap.SearchAllUids() : new List<long>();
+                                        }
+                                    }
+                                    else
+                                    {
+                                        uids = sel.Exists > 0 ? imap.SearchAllUids() : new List<long>();
+                                    }
+                                    totalNewUids += uids.Count;
 
-                                    int rec = _store.ReconcileFolderServerUids(acc.Id, folder.RawName, sel.UidValidity, serverUidSet);
-                                    totalReconciled += rec;
+                                    int rec = 0;
+                                    if (!incremental)
+                                    {
+                                        HashSet<long> serverUidSet = new HashSet<long>(uids);
+                                        rec = _store.ReconcileFolderServerUids(acc.Id, folder.RawName, sel.UidValidity, serverUidSet);
+                                        totalReconciled += rec;
+                                    }
 
-                                    HashSet<long> localUids = _store.GetFolderLocalUids(acc.Id, folder.RawName, sel.UidValidity);
+                                    HashSet<long> localUids = incremental
+                                        ? new HashSet<long>()
+                                        : _store.GetFolderLocalUids(acc.Id, folder.RawName, sel.UidValidity);
                                     int downloadedInFolder = 0;
                                     for (int i = uids.Count - 1; i >= 0; i--)
                                     {
                                         long uid = uids[i];
-                                        if (localUids.Contains(uid)) continue;
+                                        if (!incremental && localUids.Contains(uid)) continue;
 
                                         ImapFetchedMessage fetched = imap.FetchMessageByUid(uid, acc.MarkReadOnServer);
                                         if (fetched.RawBytes == null || fetched.RawBytes.Length == 0) continue;
@@ -1851,23 +2173,46 @@ namespace Pemail.UI
                                         downloadedInFolder++;
                                         totalDownloaded++;
 
-                                        if (downloadedInFolder % 15 == 0)
+                                        if (downloadedInFolder % 25 == 0)
+                                        {
+                                            SetStatus(string.Format("{0} / {1}: скачано {2} шт.", acc.DisplayName, folder.DisplayName, downloadedInFolder));
+                                        }
+                                        // Индекс весит десятки мегабайт — сохраняем его не на каждые
+                                        // N писем, а не чаще раза в 20 секунд и в конце папки.
+                                        if ((DateTime.UtcNow - lastIndexSave).TotalSeconds >= 20)
                                         {
                                             _store.SaveIndex();
-                                            SetStatus(string.Format("{0} / {1}: скачано {2}...", acc.DisplayName, folder.DisplayName, downloadedInFolder));
+                                            lastIndexSave = DateTime.UtcNow;
                                         }
                                     }
 
                                     if (downloadedInFolder > 0 || rec > 0)
                                     {
                                         _store.SaveIndex();
+                                        lastIndexSave = DateTime.UtcNow;
                                     }
+                                    folderSw.Stop();
+                                    MailLog.Info("SYNC", string.Format(
+                                        "{0} / {1}: {2:0.00} с, UID на сервере {3}, скачано {4}, сверено {5}, режим {6}.",
+                                        acc.DisplayName, folder.DisplayName, folderSw.Elapsed.TotalSeconds,
+                                        uids.Count, downloadedInFolder, rec, incremental ? "инкрементальный" : "полный"));
                                 }
                             }
                         }
                         catch (Exception accEx)
                         {
-                            SetStatus("Ошибка (" + acc.DisplayName + "): " + accEx.Message);
+                            string where = string.IsNullOrEmpty(currentFolder)
+                                ? "подключение"
+                                : "папка " + currentFolder;
+                            MailLog.Error("SYNC", string.Format("Ошибка синхронизации {0}: {1} ({2}).",
+                                acc.DisplayName, where, fastInboxOnly ? "быстрая проверка" : "полная"), accEx);
+                            syncErrors.Add(acc.DisplayName + " — " + where + ": " + accEx.Message);
+                            SetStatus("Ошибка (" + acc.DisplayName + " / " + where + "): " + accEx.Message);
+                        }
+                        finally
+                        {
+                            accSw.Stop();
+                            MailLog.Info("SYNC", string.Format("Аккаунт {0}: {1:0.00} с.", acc.DisplayName, accSw.Elapsed.TotalSeconds));
                         }
                     }
                 });
@@ -1884,14 +2229,21 @@ namespace Pemail.UI
                 }
 
                 string label = fastInboxOnly ? "Входящие проверены" : "Синхронизация завершена";
-                if (totalDownloaded > 0 || totalReconciled > 0)
+                string changes = (totalDownloaded > 0 || totalReconciled > 0)
+                    ? string.Format("Новых: {0}, удалено/обновлено с сервера: {1}.", totalDownloaded, totalReconciled)
+                    : "Изменений нет.";
+                if (syncErrors.Count > 0)
                 {
-                    TxtStatusBar.Text = string.Format("{0} за {1}. Новых: {2}, удалено/обновлено с сервера: {3}.", label, secStr, totalDownloaded, totalReconciled);
+                    TxtStatusBar.Text = string.Format("{0} за {1}, но с ошибками ({2}): {3} {4} Журнал: {5}",
+                        label, secStr, syncErrors.Count, changes, syncErrors[0], MailLog.CurrentLogPath);
                 }
                 else
                 {
-                    TxtStatusBar.Text = string.Format("{0} за {1}. Изменений нет.", label, secStr);
+                    TxtStatusBar.Text = string.Format("{0} за {1}. {2}", label, secStr, changes);
                 }
+                MailLog.Info("SYNC", string.Format("{0} за {1:0.00} с: новых {2}, сверено/обновлено {3}, UID получено {4}.",
+                    fastInboxOnly ? "Быстрая проверка" : "Полная синхронизация",
+                    sw.Elapsed.TotalSeconds, totalDownloaded, totalReconciled, totalNewUids));
             }
             finally
             {
@@ -1899,11 +2251,137 @@ namespace Pemail.UI
                 BtnSync.IsEnabled = true;
                 SetSyncProgressActive(false);
             }
+
+            // После быстрой проверки не мешаем работе: остальную историю
+            // (и новые письма в прочих папках) докачиваем в фоне.
+            if (fastInboxOnly) StartBackgroundBackfill();
+        }
+
+        /// <summary>
+        /// Догружает в фоне письма, которых ещё нет в локальном архиве.
+        /// Не блокирует интерфейс и приостанавливается, пока идёт ручная синхронизация.
+        /// </summary>
+        private void StartBackgroundBackfill()
+        {
+            if (_isBackfilling || _isSyncing) return;
+            _isBackfilling = true;
+            List<AccountConfig> accounts = new List<AccountConfig>(_store.Accounts);
+            Task.Run(() => BackgroundBackfillLoop(accounts));
+        }
+
+        private void BackgroundBackfillLoop(List<AccountConfig> accounts)
+        {
+            int downloaded = 0;
+            try
+            {
+                foreach (AccountConfig acc in accounts)
+                {
+                    WaitWhileSyncing();
+                    try
+                    {
+                        using (ImapClient imap = new ImapClient())
+                        {
+                            imap.Connect(acc);
+                            bool gmailLabelFolders = acc.Provider == MailProvider.Gmail;
+                            List<MailFolderInfo> folders = imap.ListFolders()
+                                .Where(f => f.IsSelectable && !f.IsAllMail &&
+                                            !(gmailLabelFolders && (f.IsImportant || f.IsStarred)))
+                                .ToList();
+
+                            foreach (MailFolderInfo folder in folders)
+                            {
+                                WaitWhileSyncing();
+                                ImapSelectResult sel = imap.SelectFolder(folder.RawName, !acc.MarkReadOnServer);
+                                if (sel.Exists <= 0) continue;
+
+                                // Если локально уже столько же писем, сколько на сервере,
+                                // не тратим время на полный список UID.
+                                int localOnServer = _store.CountFolderOnServer(acc.Id, folder.RawName, sel.UidValidity);
+                                if (localOnServer >= sel.Exists) continue;
+
+                                List<long> uids = imap.SearchAllUids();
+                                if (uids.Count == 0) continue;
+                                HashSet<long> localUids = _store.GetFolderLocalUids(acc.Id, folder.RawName, sel.UidValidity);
+                                int downloadedInFolder = 0;
+                                DateTime lastSave = DateTime.UtcNow;
+                                for (int i = uids.Count - 1; i >= 0; i--)
+                                {
+                                    WaitWhileSyncing();
+                                    long uid = uids[i];
+                                    if (localUids.Contains(uid)) continue;
+
+                                    ImapFetchedMessage fetched = imap.FetchMessageByUid(uid, acc.MarkReadOnServer);
+                                    if (fetched.RawBytes == null || fetched.RawBytes.Length == 0) continue;
+
+                                    _store.SaveMessage(acc.Id, folder.RawName, folder.DisplayName, sel.UidValidity, uid, fetched.RawBytes, fetched.IsRead, true, false);
+                                    downloadedInFolder++;
+                                    downloaded++;
+
+                                    if (downloadedInFolder % 25 == 0)
+                                    {
+                                        SetStatus(string.Format("Фоновая догрузка: {0} / {1} — уже {2} шт.",
+                                            acc.DisplayName, folder.DisplayName, downloaded));
+                                    }
+                                    if ((DateTime.UtcNow - lastSave).TotalSeconds >= 20)
+                                    {
+                                        _store.SaveIndex();
+                                        lastSave = DateTime.UtcNow;
+                                    }
+                                }
+                                if (downloadedInFolder > 0)
+                                {
+                                    _store.SaveIndex();
+                                    MailLog.Info("BACKFILL", string.Format("{0} / {1}: догружено {2} писем.",
+                                        acc.DisplayName, folder.DisplayName, downloadedInFolder));
+                                }
+                            }
+                        }
+                    }
+                    catch (Exception accEx)
+                    {
+                        MailLog.Error("BACKFILL", "Фоновая догрузка " + acc.DisplayName, accEx);
+                    }
+                }
+            }
+            finally
+            {
+                _isBackfilling = false;
+                if (downloaded > 0)
+                {
+                    try
+                    {
+                        Dispatcher.BeginInvoke(new Action(() =>
+                        {
+                            RebuildFolderTree();
+                            RefreshMessageList();
+                            UpdateQuotaBar();
+                            TxtStatusBar.Text = string.Format("Фоновая догрузка завершена: {0} писем.", downloaded);
+                        }));
+                    }
+                    catch { }
+                    MailLog.Info("BACKFILL", string.Format("Фоновая догрузка завершена: {0} писем.", downloaded));
+                }
+            }
+        }
+
+        private void WaitWhileSyncing()
+        {
+            while (_isSyncing)
+            {
+                System.Threading.Thread.Sleep(300);
+            }
         }
 
         private void SetStatus(string text)
         {
-            Dispatcher.BeginInvoke(new Action(() => { TxtStatusBar.Text = text; }));
+            try
+            {
+                Dispatcher.BeginInvoke(new Action(() => { TxtStatusBar.Text = text; }));
+            }
+            catch
+            {
+                // Окно уже закрывается — обновлять статус некуда.
+            }
         }
     }
 }

@@ -12,7 +12,7 @@
         <Border DockPanel.Dock="Top" Background="{DynamicResource BgPanel}" BorderBrush="{DynamicResource BorderSubtle}" BorderThickness="0,0,0,1" Padding="8,6">
             <DockPanel LastChildFill="True">
                 <StackPanel DockPanel.Dock="Left" Orientation="Horizontal">
-                    <Button x:Name="BtnSync" Style="{StaticResource PrimaryButton}" Click="BtnSync_Click" Margin="0,0,6,0" ToolTip="Полная синхронизация всех папок с сервером (Ctrl+Shift+R). Быстрая проверка Входящих — Ctrl+R или F5">
+                    <Button x:Name="BtnSync" Style="{StaticResource PrimaryButton}" Click="BtnSync_Click" Margin="0,0,6,0" ToolTip="Полная синхронизация всех папок с сервером (Ctrl+Shift+R). Быстрая проверка Входящих — F5">
                         <StackPanel Orientation="Horizontal">
                             <Viewbox Width="13" Height="13" Margin="0,0,5,0">
                                 <Canvas Width="24" Height="24">
@@ -23,7 +23,7 @@
                         </StackPanel>
                     </Button>
 
-                    <Button x:Name="BtnCompose" Click="BtnCompose_Click" Margin="0,0,6,0" ToolTip="Написать новое письмо">
+                    <Button x:Name="BtnCompose" Click="BtnCompose_Click" Margin="0,0,6,0" ToolTip="Написать новое письмо (Ctrl+N)">
                         <StackPanel Orientation="Horizontal">
                             <Viewbox Width="13" Height="13" Margin="0,0,5,0">
                                 <Canvas Width="24" Height="24">
@@ -177,12 +177,35 @@
             </DockPanel>
         </Border>
 
-        <!-- Нижняя строка состояния -->
+        <!-- Нижняя строка состояния (в одну линию: больше места статусу синхронизации, справа — квота с обрезкой при нехватке ширины) -->
         <Border DockPanel.Dock="Bottom" Background="{DynamicResource BgPanel}" BorderBrush="{DynamicResource BorderSubtle}" BorderThickness="0,1,0,0" Padding="10,4">
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto"/>
+                    <ColumnDefinition Width="1.4*" MinWidth="260"/>
+                    <ColumnDefinition Width="12"/>
+                    <ColumnDefinition Width="*"/>
+                </Grid.ColumnDefinitions>
+                <ProgressBar x:Name="PrgSync" Grid.Column="0" Width="80" Height="10" Margin="0,0,8,0" VerticalAlignment="Center" Visibility="Collapsed" IsIndeterminate="False"/>
+                <TextBlock x:Name="TxtStatusBar" Grid.Column="1" FontSize="11" Foreground="{DynamicResource TextMuted}" Text="Готово"
+                           VerticalAlignment="Center" TextTrimming="CharacterEllipsis"
+                           ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/>
+                <TextBlock x:Name="TxtQuotaBar" Grid.Column="3" FontSize="11" Foreground="{DynamicResource TextSecondary}"
+                           VerticalAlignment="Center" TextAlignment="Right" TextTrimming="CharacterEllipsis"
+                           ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/>
+            </Grid>
+        </Border>
+
+        <!-- Нижняя панель: свернутые письма в виде вкладок (над строкой состояния) -->
+        <Border x:Name="PanelComposeTabs" DockPanel.Dock="Bottom" Visibility="Collapsed"
+                Background="{DynamicResource BgPanel}" BorderBrush="{DynamicResource BorderSubtle}"
+                BorderThickness="0,1,0,0" Padding="8,4">
             <DockPanel>
-                <TextBlock x:Name="TxtQuotaBar" DockPanel.Dock="Right" FontSize="11" Foreground="{DynamicResource TextSecondary}"/>
-                <ProgressBar x:Name="PrgSync" DockPanel.Dock="Left" Width="120" Height="10" Margin="0,0,8,0" Visibility="Collapsed" IsIndeterminate="False"/>
-                <TextBlock x:Name="TxtStatusBar" FontSize="11" Foreground="{DynamicResource TextMuted}" Text="Готово"/>
+                <TextBlock DockPanel.Dock="Left" Text="Письма в работе:" FontSize="11" Foreground="{DynamicResource TextMuted}"
+                           VerticalAlignment="Center" Margin="0,0,8,0"/>
+                <ScrollViewer HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Disabled">
+                    <StackPanel x:Name="ComposeTabsHost" Orientation="Horizontal"/>
+                </ScrollViewer>
             </DockPanel>
         </Border>
 
@@ -344,7 +367,7 @@
                                     </StackPanel>
                                 </Button>
 
-                                <Button x:Name="BtnReply" Click="BtnReply_Click" Margin="0,0,5,4" Padding="8,4" FontSize="11">
+                                <Button x:Name="BtnReply" Click="BtnReply_Click" Margin="0,0,5,4" Padding="8,4" FontSize="11" ToolTip="Ответить на выбранное письмо (Ctrl+R)">
                                     <StackPanel Orientation="Horizontal">
                                         <Viewbox Width="12" Height="12" Margin="0,0,4,0">
                                             <Canvas Width="24" Height="24">

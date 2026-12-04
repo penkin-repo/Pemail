@@ -25,6 +25,7 @@
    - Пароли приложений и OAuth refresh-токены шифруются через `ProtectedData` (`DataProtectionScope.CurrentUser`) в `Models/AccountConfig.cs`.
    - Никогда не коммитить `PemailData/`, `bin/`, `obj/`, `*.eml`, `*.eml.gz`, `accounts.json`, `oauth-client.json`, `client_secret_*.json`, `index.json`, `contacts.json`, `lists.json`, `drafts.json`, `DraftFiles/`.
    - Перед удалением писем с сервера в режиме архивации (`CleanupWindow`, `BtnArchiveSingle_Click`) **обязательно** проверять `ArchiveStore.VerifyLocalCopy(entry)`.
+   - `Net/MailLog.cs` предназначен только для диагностики этапов и ошибок. Не записывать в журнал пароли, OAuth access/refresh-токены, Client Secret, AUTH-команды с учётными данными или содержимое писем.
 
 2. **Логика синхронизации и архива (`Storage/ArchiveStore.cs`, `UI/MainWindow.xaml.cs`):**
    - `OnServer = true, IsArchived = false` — обычное синхронизированное письмо. Если его удалили на сервере (Яндекс/Gmail), `ReconcileFolderServerUids` удаляет его и локально при синхронизации.
@@ -33,12 +34,13 @@
    - Синхронизация никогда не удаляет архивные письма (`IsArchived = true`) с диска: если письмо исчезло на сервере, она лишь снимает флаг `OnServer`.
    - Локальные черновики (`IsDraft = true`, `drafts.json`, `DraftFiles/`) не участвуют в серверной сверке и не должны удаляться синхронизацией.
    - `RebuildFolderTree()` обязан сохранять текущую выбранную папку пользователя и не сбрасывать выделение на «Все письма».
+   - Быстрая проверка (`F5`) спрашивает только UID новее локального максимума (`ArchiveStore.GetFolderMaxUid` + `ImapClient.SearchUidsSince`) и не выполняет сверку удалений; полная синхронизация (`Ctrl+Shift+R`) перебирает все UID и сверяет удаления. Фоновая догрузка не должна идти параллельно с ручной синхронизацией.
 
 3. **Сетевые протоколы (`Net/ImapClient.cs`, `Net/SmtpClientEx.cs`, `Net/GoogleOAuth.cs`):**
    - Gmail OAuth использует Authorization Code + PKCE с loopback-redirect и XOAUTH2 для IMAP/SMTP; Client ID / Client Secret загружаются из `PemailData/oauth-client.json`, а не встраиваются в исходники.
    - Скачивание по умолчанию идёт через `BODY.PEEK[]`, чтобы не сбивать статус «непрочитано» на сервере (если не включено `MarkReadOnServer`).
    - Для реального освобождения квоты на Gmail и Яндексе удаление выполняется через `UID COPY` в Корзину (`\Trash`) + `+FLAGS.SILENT (\Deleted)` + `EXPUNGE` (и опционально `EmptyTrash`).
-   - В `ImapClient.ListFolders()` папка `[Gmail]/All Mail` (`\All`) исключается из скачивания в `MainWindow` во избежание дублирования писем.
+   - В `ImapClient.ListFolders()` папки-метки Gmail `[Gmail]/All Mail` (`\All`), «Важное» и «Помеченные» (`MailFolderInfo.IsIgnoredGmailLabelName`) исключаются из скачивания в `MainWindow` во избежание дублирования писем.
    - При отправке через Gmail `IMAP APPEND` в `Sent` не делается (Gmail сам сохраняет отправленные письма в `Sent`).
 
 4. **UI и темы (`App.xaml`, `UI/ThemeManager.cs`):**
@@ -47,3 +49,6 @@
    - Все иконки в интерфейсе — векторные `Geometry` (`Path`) в `App.xaml`, без юникод-эмодзи.
    - В списке писем используется `SelectionMode="Extended"` (`Shift`/`Ctrl`), без чекбоксов.
    - В `ComposeWindow` поддерживается отправка по `Ctrl+Enter` и автоподсказки адресов из `ArchiveStore.SuggestContacts`.
+   - Окна `ComposeWindow` — немодальные и **без `Owner`**: иначе сворачивание письма утягивает за собой главное окно. `WM_SYSCOMMAND` / `SC_MINIMIZE` перехватывается в `HwndSource`, письмо прячется и показывается вкладкой в `PanelComposeTabs` главного окна, а не сворачивает всё приложение.
+   - Перетаскивание файлов в `ComposeWindow` добавляет вложения; обрабатывать только `DataFormats.FileDrop` через `PreviewDragOver` / `PreviewDrop`, чтобы не ломать перетаскивание текста внутри письма.
+   - Горячие клавиши главного окна: `Ctrl+N` — новое письмо, `Ctrl+R` — ответ на выбранное (кроме случая, когда фокус в поле ввода), `F5` — быстрая проверка, `Ctrl+Shift+R` — полная синхронизация.

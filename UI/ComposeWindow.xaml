@@ -4,6 +4,9 @@
         Title="Новое письмо" Height="540" Width="690"
         WindowStartupLocation="CenterOwner" ResizeMode="CanResizeWithGrip"
         Background="{DynamicResource BgWindow}" Foreground="{DynamicResource TextPrimary}"
+        AllowDrop="True"
+        PreviewDragOver="Window_PreviewDragOver"
+        PreviewDrop="Window_PreviewDrop"
         PreviewKeyDown="Window_PreviewKeyDown">
     <DockPanel Margin="10">
         <Border DockPanel.Dock="Top" Background="{DynamicResource BgPanel}" BorderBrush="{DynamicResource BorderSubtle}" BorderThickness="1" CornerRadius="6" Padding="10" Margin="0,0,0,8">
@@ -105,16 +108,20 @@
 
         <Border DockPanel.Dock="Top" Background="{DynamicResource BgPanel}" BorderBrush="{DynamicResource BorderSubtle}" BorderThickness="1" CornerRadius="6" Padding="6" Margin="0,0,0,8">
             <DockPanel>
-                <Button DockPanel.Dock="Left" Click="BtnAttach_Click" Margin="0,0,8,0">
-                    <StackPanel Orientation="Horizontal">
-                        <Viewbox Width="13" Height="13" Margin="0,0,5,0">
-                            <Canvas Width="24" Height="24">
-                                <Path Data="{StaticResource IconPaperclip}" Stroke="{DynamicResource IconStroke}" StrokeThickness="2" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"/>
-                            </Canvas>
-                        </Viewbox>
-                        <TextBlock Text="Вложение"/>
-                    </StackPanel>
-                </Button>
+                <StackPanel DockPanel.Dock="Left" Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,10,0">
+                    <Button Click="BtnAttach_Click" Margin="0,0,8,0">
+                        <StackPanel Orientation="Horizontal">
+                            <Viewbox Width="13" Height="13" Margin="0,0,5,0">
+                                <Canvas Width="24" Height="24">
+                                    <Path Data="{StaticResource IconPaperclip}" Stroke="{DynamicResource IconStroke}" StrokeThickness="2" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"/>
+                                </Canvas>
+                            </Viewbox>
+                            <TextBlock Text="Вложение"/>
+                        </StackPanel>
+                    </Button>
+                    <TextBlock x:Name="TxtDropHint" Text="или перетащите файлы в окно письма"
+                               FontSize="11" Foreground="{DynamicResource TextMuted}" VerticalAlignment="Center"/>
+                </StackPanel>
                 <WrapPanel x:Name="PanelAttachments" VerticalAlignment="Center"/>
             </DockPanel>
         </Border>
@@ -128,6 +135,8 @@
                     <ProgressBar x:Name="PrgSend" DockPanel.Dock="Right" Width="130" Height="6"
                                  VerticalAlignment="Center" Margin="12,0,0,0" Visibility="Collapsed"
                                  Foreground="{DynamicResource AccentBrush}" Background="{DynamicResource BorderSubtle}" BorderThickness="0"/>
+                    <Button DockPanel.Dock="Right" Content="Журнал" Click="BtnOpenLog_Click" Padding="7,2" FontSize="11"
+                            VerticalAlignment="Center" Margin="10,0,0,0" ToolTip="Открыть сегодняшний журнал диагностики SMTP/IMAP"/>
                     <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                         <Ellipse Width="7" Height="7" Fill="{DynamicResource AccentBrush}" VerticalAlignment="Center" Margin="0,0,8,0"/>
                         <TextBlock x:Name="TxtStatus" VerticalAlignment="Center" Foreground="{DynamicResource TextPrimary}"

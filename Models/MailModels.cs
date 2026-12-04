@@ -40,6 +40,65 @@ namespace Pemail.Models
                 return a.Contains("\\all");
             }
         }
+
+        /// <summary>
+        /// Папка с флагом \Flagged. В Gmail это метка «Помеченные» (Starred),
+        /// поэтому она содержит те же письма, что и другие папки.
+        /// </summary>
+        public bool IsStarred
+        {
+            get
+            {
+                string a = (Attributes ?? string.Empty).ToLowerInvariant();
+                return a.Contains("\\flagged") || IsStarredName(DisplayName);
+            }
+        }
+
+        /// <summary>
+        /// Папка «Важное» (Gmail Important). Отдельного атрибута у неё нет,
+        /// поэтому определяем по имени — в т.ч. локализованному.
+        /// </summary>
+        public bool IsImportant
+        {
+            get
+            {
+                string a = (Attributes ?? string.Empty).ToLowerInvariant();
+                return a.Contains("\\important") || IsImportantName(DisplayName);
+            }
+        }
+
+        /// <summary>
+        /// Папки-метки Gmail («Важное», «Помеченные») отдаются сервером как папки,
+        /// но содержат дубли писем из других папок, поэтому в локальный архив не попадают.
+        /// </summary>
+        public static bool IsIgnoredGmailLabelName(string displayName)
+        {
+            return IsImportantName(displayName) || IsStarredName(displayName);
+        }
+
+        private static bool IsImportantName(string displayName)
+        {
+            return MatchesFolderTail(displayName, "important", "важное", "важные");
+        }
+
+        private static bool IsStarredName(string displayName)
+        {
+            return MatchesFolderTail(displayName, "starred", "помеченные");
+        }
+
+        private static bool MatchesFolderTail(string displayName, params string[] names)
+        {
+            string d = (displayName ?? string.Empty).Trim().ToLowerInvariant();
+            if (d.Length == 0) return false;
+
+            int slash = d.LastIndexOf('/');
+            string tail = slash >= 0 ? d.Substring(slash + 1) : d;
+            foreach (string name in names)
+            {
+                if (string.Equals(tail, name, StringComparison.Ordinal)) return true;
+            }
+            return false;
+        }
     }
 
     public class AttachmentStyleInfo

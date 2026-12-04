@@ -104,32 +104,38 @@ namespace Pemail.Net
             private StreamWriter _writer;
             private bool _connected;
 
-            public void ConnectAndAuth(AccountConfig account)
+            public void ConnectAndAuth(AccountConfig account, Action<string> stage = null)
             {
                 Dispose();
                 _tcp = new TcpClient();
                 _tcp.ReceiveTimeout = 60000;
                 _tcp.SendTimeout = 60000;
+                ReportStage(stage, "Подключение к SMTP " + account.SmtpHost + ":" + account.SmtpPort + "...");
                 _tcp.Connect(account.SmtpHost, account.SmtpPort);
+                ReportStage(stage, "TCP-соединение установлено.");
 
                 _stream = _tcp.GetStream();
                 if (account.SmtpImplicitTls)
                 {
+                    ReportStage(stage, "Установка защищённого TLS-соединения...");
                     SslStream ssl = new SslStream(_stream, false);
                     ssl.AuthenticateAsClient(account.SmtpHost);
                     _stream = ssl;
+                    ReportStage(stage, "TLS-соединение установлено.");
                 }
 
                 _reader = new StreamReader(_stream, Encoding.ASCII);
                 _writer = new StreamWriter(_stream, Encoding.ASCII) { NewLine = "\r\n", AutoFlush = true };
 
                 string ehloDomain = ExtractDomain(account.Email);
+                ReportStage(stage, "Ожидание приветствия SMTP-сервера...");
                 ExpectCode(_reader, 220);
                 _writer.WriteLine("EHLO " + ehloDomain);
                 ExpectCode(_reader, 250);
 
                 if (!account.SmtpImplicitTls)
                 {
+                    ReportStage(stage, "Переключение SMTP-соединения на STARTTLS...");
                     _writer.WriteLine("STARTTLS");
                     ExpectCode(_reader, 220);
                     SslStream ssl = new SslStream(_tcp.GetStream(), false);
@@ -139,14 +145,19 @@ namespace Pemail.Net
                     _writer = new StreamWriter(_stream, Encoding.ASCII) { NewLine = "\r\n", AutoFlush = true };
                     _writer.WriteLine("EHLO " + ehloDomain);
                     ExpectCode(_reader, 250);
+                    ReportStage(stage, "STARTTLS установлен.");
                 }
 
                 if (account.UsesOAuth)
                 {
-                    AuthenticateXoauth2(account.Email, GoogleOAuth.GetAccessToken(account));
+                    ReportStage(stage, "Получение access-токена Google...");
+                    string accessToken = GoogleOAuth.GetAccessToken(account);
+                    ReportStage(stage, "Авторизация SMTP через XOAUTH2...");
+                    AuthenticateXoauth2(account.Email, accessToken);
                 }
                 else
                 {
+                    ReportStage(stage, "Авторизация SMTP через AUTH LOGIN...");
                     _writer.WriteLine("AUTH LOGIN");
                     ExpectCode(_reader, 334);
                     _writer.WriteLine(Convert.ToBase64String(Encoding.UTF8.GetBytes(account.Email)));
@@ -155,6 +166,7 @@ namespace Pemail.Net
                     ExpectCode(_reader, 235);
                 }
                 _connected = true;
+                ReportStage(stage, "SMTP-авторизация выполнена.");
             }
 
             private void AuthenticateXoauth2(string email, string accessToken)
@@ -191,12 +203,18 @@ namespace Pemail.Net
                 return line;
             }
 
+            private static void ReportStage(Action<string> callback, string message)
+            {
+                MailLog.Info("SMTP", message);
+                if (callback != null) callback(message);
+            }
+
             public bool IsConnected
             {
                 get { return _connected && _tcp != null && _tcp.Connected; }
             }
 
-            public void SendMessage(string fromEmail, List<string> recipients, byte[] rawMime)
+            public void SendMessage(string fromEmail, List<string> recipients, byte[] rawMime, Action<string> stage = null)
             {
                 if (!IsConnected) throw new IOException("Нет активного SMTP-соединения.");
                 if (recipients == null || recipients.Count == 0)
@@ -219,9 +237,11 @@ namespace Pemail.Net
                     throw new IOException("Не найдено ни одного корректного email-адреса получателя.");
                 }
 
+                ReportStage(stage, "SMTP: проверка адреса отправителя...");
                 _writer.WriteLine("MAIL FROM:<" + ExtractEmailAddress(fromEmail) + ">");
                 ExpectCode(_reader, 250);
 
+                ReportStage(stage, "SMTP: проверка получателей (" + validRecipients.Count + ")...");
                 foreach (string addr in validRecipients)
                 {
                     _writer.WriteLine("RCPT TO:<" + addr + ">");
@@ -231,6 +251,7 @@ namespace Pemail.Net
                 _writer.WriteLine("DATA");
                 ExpectCode(_reader, 354);
 
+                ReportStage(stage, "Передача письма на SMTP-сервер (" + rawMime.Length + " байт)...");
                 string mimeText = Encoding.ASCII.GetString(rawMime);
                 string dotStuffed = mimeText.Replace("\r\n.", "\r\n..");
                 if (dotStuffed.StartsWith(".")) dotStuffed = "." + dotStuffed;
@@ -238,6 +259,7 @@ namespace Pemail.Net
                 if (!dotStuffed.EndsWith("\r\n")) _writer.Write("\r\n");
                 _writer.WriteLine(".");
                 ExpectCode(_reader, 250);
+                ReportStage(stage, "SMTP-сервер принял письмо.");
             }
 
             public void TryReset()
@@ -269,12 +291,12 @@ namespace Pemail.Net
             }
         }
 
-        public static void Send(AccountConfig account, List<string> recipients, byte[] rawMime)
+        public static void Send(AccountConfig account, List<string> recipients, byte[] rawMime, Action<string> stage = null)
         {
             using (SmtpSession session = new SmtpSession())
             {
-                session.ConnectAndAuth(account);
-                session.SendMessage(account.Email, recipients, rawMime);
+                session.ConnectAndAuth(account, stage);
+                session.SendMessage(account.Email, recipients, rawMime, stage);
             }
         }
 
