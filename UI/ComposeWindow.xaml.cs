@@ -47,6 +47,7 @@ namespace Pemail.UI
         private TextBox _activeRecipientBox;
         private bool _suggestShowIfEmpty;
         private bool _suppressSuggest;
+        private bool _skipSuggestOnFirstFocus;
         private bool _suppressListSelection;
         private bool _isBatchSending;
         private bool _isSending;
@@ -104,6 +105,7 @@ namespace Pemail.UI
             DraftEntry existingDraft = null)
         {
             InitializeComponent();
+            Loaded += ComposeWindow_Loaded;
             _store = store;
 
             if (existingDraft != null)
@@ -243,6 +245,53 @@ namespace Pemail.UI
             {
                 _suppressDirty = false;
                 _isDirty = false;
+            }
+        }
+
+        /// <summary>
+        /// При открытии письма ставит курсор в «Кому»; далее Tab ведёт в «Тему», потом в тело
+        /// (см. TabIndex в ComposeWindow.xaml). BeginInvoke нужен, чтобы фокус не перебило
+        /// автоматическое назначение фокуса WPF при показе окна.
+        /// </summary>
+        private void ComposeWindow_Loaded(object sender, RoutedEventArgs e)
+        {
+            Dispatcher.BeginInvoke(new Action(delegate
+            {
+                if (!IsVisible) return;
+                // В режиме рассылки поле «Кому» скрыто — фокус в список адресов.
+                if (TglBatch.IsChecked == true && TxtBatchTo.IsVisible)
+                {
+                    TxtBatchTo.Focus();
+                    TxtBatchTo.CaretIndex = TxtBatchTo.Text == null ? 0 : TxtBatchTo.Text.Length;
+                    return;
+                }
+                // Не показываем попап недавних адресов от первого фокуса, только после ввода.
+                _skipSuggestOnFirstFocus = true;
+                TxtTo.Focus();
+                TxtTo.CaretIndex = TxtTo.Text == null ? 0 : TxtTo.Text.Length;
+            }), System.Windows.Threading.DispatcherPriority.Input);
+        }
+
+        /// <summary>
+        /// Переводит фокус в тело письма: в rich-редактор, если он уже создан
+        /// (вставка таблицы и т.п.), иначе в обычное текстовое поле.
+        /// </summary>
+        private void FocusBodyEditor()
+        {
+            if (_richBody != null && _richBody.IsVisible)
+            {
+                _richBody.Focus();
+                return;
+            }
+            TxtBodyPlain.Focus();
+        }
+
+        private void TxtSubject_PreviewKeyDown(object sender, KeyEventArgs e)
+        {
+            if (e.Key == Key.Tab && Keyboard.Modifiers == ModifierKeys.None)
+            {
+                e.Handled = true;
+                FocusBodyEditor();
             }
         }
 
@@ -1172,6 +1221,11 @@ namespace Pemail.UI
         private void RecipientBox_GotFocus(object sender, KeyboardFocusChangedEventArgs e)
         {
             _activeRecipientBox = sender as TextBox;
+            if (_skipSuggestOnFirstFocus)
+            {
+                _skipSuggestOnFirstFocus = false;
+                return;
+            }
             ScheduleSuggestions(false);
         }
 
@@ -1268,6 +1322,17 @@ namespace Pemail.UI
 
         private void RecipientBox_PreviewKeyDown(object sender, KeyEventArgs e)
         {
+            // Прямой Tab из «Кому» ведёт в «Тему». Если открыт попап подсказок,
+            // Tab сначала выбирает подсвеченный адрес (обрабатывается ниже).
+            if (sender == TxtTo && e.Key == Key.Tab && Keyboard.Modifiers == ModifierKeys.None &&
+                (!PopupSuggest.IsOpen || LstSuggest.SelectedItem == null))
+            {
+                e.Handled = true;
+                TxtSubject.Focus();
+                TxtSubject.CaretIndex = TxtSubject.Text == null ? 0 : TxtSubject.Text.Length;
+                return;
+            }
+
             if (!PopupSuggest.IsOpen) return;
 
             if (e.Key == Key.Down)

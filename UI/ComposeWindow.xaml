@@ -28,11 +28,11 @@
                                   Content="Рассылка (список)" Margin="8,0,0,0" Height="26" Padding="9,0"
                                   Click="TglBatch_Click"
                                   ToolTip="Отправить письмо каждому адресату по очереди отдельным письмом (без общей копии и с антиспам-паузой)"/>
-                    <ComboBox x:Name="CmbFrom" DisplayMemberPath="DisplayName" Height="26"/>
+                    <ComboBox x:Name="CmbFrom" DisplayMemberPath="DisplayName" Height="26" TabIndex="0"/>
                 </DockPanel>
 
                 <TextBlock x:Name="LblTo" Grid.Row="1" Grid.Column="0" Text="Кому:" VerticalAlignment="Center" Foreground="{DynamicResource TextMuted}" FontSize="12"/>
-                <TextBox x:Name="TxtTo" Grid.Row="1" Grid.Column="1" Height="26" VerticalContentAlignment="Center" Padding="4,0" Margin="0,0,0,6"
+                <TextBox x:Name="TxtTo" Grid.Row="1" Grid.Column="1" Height="26" VerticalContentAlignment="Center" Padding="4,0" Margin="0,0,0,6" TabIndex="1"
                          TextChanged="RecipientBox_TextChanged" PreviewKeyDown="RecipientBox_PreviewKeyDown"
                          GotKeyboardFocus="RecipientBox_GotFocus" LostKeyboardFocus="RecipientBox_LostFocus"/>
 
@@ -77,12 +77,12 @@
                 </StackPanel>
 
                 <TextBlock x:Name="LblCc" Grid.Row="2" Grid.Column="0" Text="Копия:" VerticalAlignment="Center" Foreground="{DynamicResource TextMuted}" FontSize="12"/>
-                <TextBox x:Name="TxtCc" Grid.Row="2" Grid.Column="1" Height="26" VerticalContentAlignment="Center" Padding="4,0" Margin="0,0,0,6"
+                <TextBox x:Name="TxtCc" Grid.Row="2" Grid.Column="1" Height="26" VerticalContentAlignment="Center" Padding="4,0" Margin="0,0,0,6" TabIndex="4"
                          TextChanged="RecipientBox_TextChanged" PreviewKeyDown="RecipientBox_PreviewKeyDown"
                          GotKeyboardFocus="RecipientBox_GotFocus" LostKeyboardFocus="RecipientBox_LostFocus"/>
 
                 <TextBlock Grid.Row="3" Grid.Column="0" Text="Тема:" VerticalAlignment="Center" Foreground="{DynamicResource TextMuted}" FontSize="12"/>
-                <TextBox x:Name="TxtSubject" Grid.Row="3" Grid.Column="1" Height="26" VerticalContentAlignment="Center" Padding="4,0" TextChanged="Field_TextChanged"/>
+                <TextBox x:Name="TxtSubject" Grid.Row="3" Grid.Column="1" Height="26" VerticalContentAlignment="Center" Padding="4,0" TabIndex="2" TextChanged="Field_TextChanged" PreviewKeyDown="TxtSubject_PreviewKeyDown"/>
 
                 <!-- Автоподсказка адресов -->
                 <Popup x:Name="PopupSuggest" StaysOpen="False" Placement="Bottom" AllowsTransparency="True">
@@ -186,7 +186,7 @@
         </Border>
 
         <Border x:Name="BodyHost" Background="{DynamicResource BgInput}" BorderBrush="{DynamicResource BorderSubtle}" BorderThickness="1" CornerRadius="6">
-            <TextBox x:Name="TxtBodyPlain" AcceptsReturn="True" AcceptsTab="True" TextWrapping="Wrap"
+            <TextBox x:Name="TxtBodyPlain" AcceptsReturn="True" AcceptsTab="True" TextWrapping="Wrap" TabIndex="3"
                      VerticalScrollBarVisibility="Auto" BorderThickness="0" Padding="10"
                      FontFamily="Segoe UI" FontSize="13"
                      SpellCheck.IsEnabled="False" UndoLimit="64"
