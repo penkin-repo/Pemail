@@ -67,6 +67,10 @@ C:\Windows\Microsoft.NET\Framework64\v4.0.30319\MSBuild.exe Pemail.csproj /p:Con
 
 Собранный файл: `bin\Release\Pemail.exe`.
 
+## Версионирование
+
+Версия приложения задаётся в одном месте — константах `AppInfo.Version` (major.minor.patch) и `AppInfo.VersionFull` в `AppInfo.cs`. Из них собираются атрибуты `AssemblyVersion` / `FileVersion` в `Properties/AssemblyInfo.cs`, а короткая подпись `v1.0.0` показывается мелким шрифтом в правом нижнем углу строки состояния главного окна. Для выпуска новой версии достаточно обновить обе константы и пересобрать проект.
+
 ## Хранение локальных данных
 
 Все данные хранятся портативно рядом с `Pemail.exe` в папке `PemailData\`:
@@ -86,8 +90,11 @@ C:\Windows\Microsoft.NET\Framework64\v4.0.30319\MSBuild.exe Pemail.csproj /p:Con
 ```text
 Pemail/
 ├── App.xaml / App.xaml.cs     # Ресурсы, векторные иконки, стили и старт приложения
+├── AppInfo.cs                 # Единая точка версии приложения (Version / VersionFull)
 ├── app.ico                    # Иконка приложения (PM)
 ├── Pemail.csproj              # Проект WPF (.NET Framework 4.8, без зависимостей)
+├── Properties/
+│   └── AssemblyInfo.cs        # AssemblyVersion / FileVersion из AppInfo.cs
 ├── Models/
 │   ├── AccountConfig.cs       # Модель аккаунта, пресеты Gmail/Яндекс, шифрование DPAPI
 │   └── MailModels.cs          # Модели папок, писем, контактов, цветных бейджей вложений
@@ -99,7 +106,8 @@ Pemail/
 ├── Mime/
 │   └── MimeParser.cs          # Разбор RFC 5322 / MIME / RFC 2047, кодировки, безопасный HTML
 ├── Storage/
-│   └── ArchiveStore.cs        # Архив .eml.gz, индекс, контакты, черновики, сверка удалений с сервера
+│   ├── ArchiveStore.cs        # Архив .eml.gz, индекс, контакты, черновики, сверка удалений с сервера
+│   └── SmartSearch.cs         # Нормализация и точный/нечёткий поиск по индексу писем
 └── UI/
     ├── MainWindow.xaml(.cs)   # Главное 3-панельное окно, синхронизация, превью, пакетные действия
     ├── ComposeWindow.xaml(.cs)# Написание/ответ (немодальное окно, сворачивается во вкладки), Ctrl+Enter, автоподсказки адресов

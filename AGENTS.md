@@ -54,3 +54,8 @@
    - Окна `ComposeWindow` — немодальные и **без `Owner`**: иначе сворачивание письма утягивает за собой главное окно. `WM_SYSCOMMAND` / `SC_MINIMIZE` перехватывается в `HwndSource`, письмо прячется и показывается вкладкой в `PanelComposeTabs` главного окна, а не сворачивает всё приложение.
    - Перетаскивание файлов в `ComposeWindow` добавляет вложения; обрабатывать только `DataFormats.FileDrop` через `PreviewDragOver` / `PreviewDrop`, чтобы не ломать перетаскивание текста внутри письма.
    - Горячие клавиши главного окна: `Ctrl+N` — новое письмо, `Ctrl+R` — ответ на выбранное (кроме случая, когда фокус в поле ввода), `F5` — быстрая проверка, `Ctrl+Shift+R` — полная синхронизация.
+
+5. **Версионирование (`AppInfo.cs`, `Properties/AssemblyInfo.cs`):**
+   - Номер версии задаётся только в `AppInfo.Version` (major.minor.patch) и `AppInfo.VersionFull` (четыре компонента); `Properties/AssemblyInfo.cs` ссылается на эти константы для `AssemblyVersion` / `AssemblyFileVersion` / `AssemblyInformationalVersion`.
+   - Короткая подпись `vX.Y.Z` выводится мелким шрифтом в правом нижнем углу строки состояния главного окна через `{x:Static app:AppInfo.DisplayVersion}`; не дублировать номер версии в других окнах.
+   - При выпуске новой версии обновлять обе константы в `AppInfo.cs` и пересобирать проект.

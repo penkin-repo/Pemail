@@ -51,6 +51,8 @@
       <DependentUpon>App.xaml</DependentUpon>
       <SubType>Code</SubType>
     </Compile>
+    <Compile Include="AppInfo.cs" />
+    <Compile Include="Properties\AssemblyInfo.cs" />
     <Compile Include="Models\AccountConfig.cs" />
     <Compile Include="Models\MailModels.cs" />
     <Compile Include="Mime\MimeParser.cs" />
